@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/run-result.schema.json",
+  "title": "GoalFlow Run Result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "record_type", "goal_id", "stage_id", "run_id", "status", "summary", "findings", "artifacts", "blockers", "checks", "next_step"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "record_type": {"const": "goalflow_run_result"},
+    "goal_id": {"type": "string"},
+    "stage_id": {"type": "string"},
+    "run_id": {"type": "string"},
+    "status": {"enum": ["succeeded", "needs_review", "partial", "blocked", "failed"]},
+    "verifies_run_id": {"type": "string"},
+    "verdict": {"enum": ["accept", "revise", "reject", "blocked"]},
+    "actor_id": {"type": "string"},
+    "summary": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 1200}},
+    "findings": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
+    "artifacts": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
+    "blockers": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "exit_code", "evidence_ref"],
+        "properties": {
+          "id": {"type": "string"},
+          "status": {"enum": ["passed", "failed", "blocked"]},
+          "exit_code": {"type": ["integer", "null"]},
+          "evidence_ref": {"type": "string"}
+        }
+      }
+    },
+    "changed_file_inventory": {"type": "string"},
+    "next_step": {"type": "string"}
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/goal.schema.json",
+  "title": "GoalFlow Goal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "record_type", "goal_id", "objective", "status", "revision", "stage_order", "stages", "runs", "current_stage_id", "issues"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "record_type": {"const": "goalflow_goal"},
+    "goal_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "objective": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "status": {"enum": ["draft", "active", "blocked", "completed", "cancelled", "archived"]},
+    "revision": {"type": "integer", "minimum": 0},
+    "stage_order": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+    "stages": {"type": "object", "additionalProperties": {"$ref": "stage.schema.json"}},
+    "runs": {"type": "object", "additionalProperties": {"type": "object"}},
+    "current_stage_id": {"type": ["string", "null"]},
+    "issues": {"type": "array", "items": {"type": "string"}, "maxItems": 100}
+  }
+}

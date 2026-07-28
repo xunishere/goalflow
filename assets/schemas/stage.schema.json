@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/stage.schema.json",
+  "title": "GoalFlow Stage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "record_type", "goal_id", "stage_id", "kind", "status", "revision", "supersedes_stage_id", "run_ids"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "record_type": {"const": "goalflow_stage"},
+    "goal_id": {"type": "string"},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "kind": {"enum": ["review", "planning", "implementation", "validation", "completed"]},
+    "status": {"enum": ["pending", "active", "awaiting_validation", "succeeded", "blocked", "failed", "cancelled"]},
+    "revision": {"type": "integer", "minimum": 0},
+    "supersedes_stage_id": {"type": ["string", "null"]},
+    "run_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+  }
+}

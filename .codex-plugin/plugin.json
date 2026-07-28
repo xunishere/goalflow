@@ -1,0 +1,28 @@
+{
+  "name": "goalflow",
+  "version": "0.1.0+codex.20260719020552",
+  "description": "Deterministic, recoverable Goal/Stage/Run orchestration for Codex projects.",
+  "author": {
+    "name": "Local developer"
+  },
+  "skills": "./skills/",
+  "keywords": [
+    "codex",
+    "orchestration",
+    "workflow",
+    "recovery"
+  ],
+  "interface": {
+    "displayName": "GoalFlow",
+    "shortDescription": "Run recoverable Goal/Stage/Run workflows.",
+    "longDescription": "GoalFlow adds a Codex-only orchestration skill and a deterministic local CLI for bounded, recoverable project workflows.",
+    "developerName": "Local developer",
+    "category": "Productivity",
+    "capabilities": [
+      "Workflow",
+      "Local state",
+      "Validation"
+    ],
+    "defaultPrompt": "Use GoalFlow to inspect or advance this project's bounded workflow."
+  }
+}
