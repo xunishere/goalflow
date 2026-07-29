@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/xunishere/goalflow/assets/task-state.schema.json",
+  "title": "GoalFlow recoverable subagent task state",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "task_id", "title", "status", "created_at", "updated_at",
+    "heartbeat_at", "workspace", "steps", "artifacts", "summary", "blocker", "error", "extensions"
+  ],
+  "properties": {
+    "schema_version": {"const": 2},
+    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "title": {"type": "string", "minLength": 1, "pattern": ".*\\S.*"},
+    "status": {"enum": ["pending", "running", "blocked", "done", "failed", "canceled", "abandoned"]},
+    "created_at": {"$ref": "#/$defs/timestamp"},
+    "updated_at": {"$ref": "#/$defs/timestamp"},
+    "heartbeat_at": {"$ref": "#/$defs/timestamp"},
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root", "task_root", "resolution"],
+      "properties": {
+        "root": {"type": "string", "minLength": 1},
+        "task_root": {"type": "string", "minLength": 1},
+        "resolution": {"enum": ["explicit", "GOALFLOW_HOME", "git-root", "user-home", "migration"]}
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/step"}
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/artifact"}
+    },
+    "summary": {"type": "string"},
+    "blocker": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "next_action", "since"],
+          "properties": {
+            "reason": {"type": "string", "minLength": 1, "pattern": ".*\\S.*"},
+            "next_action": {"type": "string", "minLength": 1, "pattern": ".*\\S.*"},
+            "since": {"$ref": "#/$defs/timestamp"}
+          }
+        }
+      ]
+    },
+    "error": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message", "at"],
+          "properties": {
+            "code": {"type": "string", "minLength": 1, "pattern": ".*\\S.*"},
+            "message": {"type": "string", "minLength": 1, "pattern": ".*\\S.*"},
+            "at": {"$ref": "#/$defs/timestamp"}
+          }
+        }
+      ]
+    },
+    "extensions": {"type": "object"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "blocked"}}, "required": ["status"]},
+      "then": {"properties": {"blocker": {"type": "object"}}},
+      "else": {"properties": {"blocker": {"type": "null"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "failed"}}, "required": ["status"]},
+      "then": {"properties": {"error": {"type": "object"}}},
+      "else": {"properties": {"error": {"type": "null"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "done"}}, "required": ["status"]},
+      "then": {"properties": {"summary": {"minLength": 1, "pattern": ".*\\S.*"}}}
+    }
+  ],
+  "$defs": {
+    "timestamp": {"type": "string", "format": "date-time"},
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "status", "note", "started_at", "completed_at", "extensions"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+        "name": {"type": "string", "minLength": 1, "pattern": ".*\\S.*"},
+        "status": {"enum": ["pending", "running", "blocked", "done", "failed", "skipped", "canceled"]},
+        "note": {"type": "string"},
+        "started_at": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/timestamp"}]},
+        "completed_at": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/timestamp"}]},
+        "extensions": {"type": "object"}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind", "description", "registered_at", "size_bytes", "sha256", "extensions"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^artifacts/(?:(?!\\.{1,2}(?:/|$))[^/\\\\]+/)*(?!\\.{1,2}$)[^/\\\\]+$"
+        },
+        "kind": {"enum": ["evidence", "deliverable", "log", "report", "temporary", "other"]},
+        "description": {"type": "string"},
+        "registered_at": {"$ref": "#/$defs/timestamp"},
+        "size_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "extensions": {"type": "object"}
+      }
+    }
+  }
+}

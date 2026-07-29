@@ -69,11 +69,15 @@ def sha256_file(path: Path) -> str:
 
 
 def fsync_dir(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
+    """Best-effort directory durability; Windows cannot open directories this way."""
     try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        pass
 
 
 def atomic_write(path: Path, data: bytes, *, refuse_existing: bool = False) -> None:

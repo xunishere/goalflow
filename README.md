@@ -1,6 +1,11 @@
 # GoalFlow
 
-GoalFlow is a Codex-only personal plugin for deterministic, recoverable Goal/Stage/Run orchestration. It ships one Skill, a standard-library Python CLI, five JSON Schemas, policy references, and contract tests. It does not ship hooks, MCP/app services, a daemon, a dispatcher, custom agents, project instructions, or Claude compatibility.
+GoalFlow contains two local, dependency-free workflow layers:
+
+- a Codex-only personal plugin for deterministic Goal/Stage/Run orchestration; and
+- an optional TaskFlow CLI plus reviewable Pi templates for planner/subagent task-state hygiene.
+
+The Codex plugin still installs no hooks, MCP/app services, daemon, dispatcher, custom agents, or project instructions. TaskFlow does not dispatch agents or modify Pi configuration; its templates are examples that must be reviewed and copied manually. No license file is currently included.
 
 ## Install
 
@@ -14,7 +19,32 @@ python3 ~/plugins/goalflow/scripts/goalflow.py --version
 python3 ~/plugins/goalflow/tests/test_goalflow.py -v
 ```
 
-## Initialize a project
+## Recoverable subagent tasks
+
+Resolve the task store explicitly or from a workspace, then initialize one bounded task:
+
+```bash
+python3 scripts/taskflow.py --workspace /path/to/project root
+python3 scripts/taskflow.py --task-root /path/to/task-store init audit-docs \
+  --title "Audit docs" --step inventory --step validate
+python3 scripts/taskflow.py --task-root /path/to/task-store status
+python3 scripts/taskflow.py --task-root /path/to/task-store doctor
+```
+
+Resolution priority is `--task-root`, `$GOALFLOW_HOME/tasks`, the nearest Git root's `.pi-tasks`, then `~/.pi-tasks`. Schema v2 records lifecycle states including `blocked`, `canceled`, and `abandoned`, plus heartbeat and workspace identity. Writes are atomic and use a per-task exclusive lock. `done`, `failed`, `canceled`, and `abandoned` are immutable terminal states; use a new task ID rather than silently reopening one.
+
+Task entries and artifact path components must be normal directories/files, not symlinks, Windows junctions, or other reparse points. TaskFlow rejects detected links before reading task state. The task root itself is canonicalized, so an explicitly selected root may resolve through a link, but links beneath that boundary fail closed.
+
+Legacy task migration is dry-run by default and durably backs up each changed state before replacing it in `--apply` mode. Apply mode always requires an explicit `--task-root`; environment, Git, and home discovery are preview-only fallbacks:
+
+```bash
+python3 scripts/taskflow.py --task-root /path/to/copied-task-store migrate
+python3 scripts/taskflow.py --task-root /path/to/copied-task-store migrate --apply
+```
+
+See [docs/pi-task-workflow.md](docs/pi-task-workflow.md), [assets/task-state.schema.json](assets/task-state.schema.json), and [templates/pi/](templates/pi/). Never run migration tests against an active real task store.
+
+## Initialize a Codex GoalFlow project
 
 Initialization is explicit and two phase:
 
