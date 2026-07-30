@@ -7,6 +7,14 @@ description: Use when a Codex project needs a recoverable multi-Goal workflow wi
 
 GoalFlow is an orchestration skill, not a scheduler. It keeps mutable workflow data beneath the selected project's `.codex-runtime` and uses the deterministic standard-library CLI at `../../scripts/goalflow.py`. Plugin installation never edits a project, installs agents, or creates hooks.
 
+## Respond concisely
+
+- Answer only the questions the user explicitly asks.
+- Add explanation only when the user requests it or when it is necessary for correctness, safety, or resolving a critical ambiguity.
+- Do not volunteer background, alternatives, roadmaps, extra suggestions, or repeated known information.
+- After executing a task, report only the necessary results, verification results, and blockers.
+- Ask a question only when a critical ambiguity prevents safe execution; otherwise proceed within the explicit scope.
+
 ## Start safely
 
 1. Resolve and trust the intended project root. Never infer it from an arbitrary writable directory.
