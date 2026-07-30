@@ -1,7 +1,7 @@
 {
   "name": "goalflow",
-  "version": "0.3.0",
-  "description": "Deterministic Goal/Stage/Run orchestration with immutable snapshot assurance.",
+  "version": "0.4.0",
+  "description": "Deterministic Goal/Stage/Run orchestration with recoverable task records and immutable snapshot assurance.",
   "author": {
     "name": "Local developer"
   },
@@ -15,12 +15,13 @@
   "interface": {
     "displayName": "GoalFlow",
     "shortDescription": "Run recoverable Goal/Stage/Run workflows.",
-    "longDescription": "GoalFlow adds a Codex-only orchestration skill and deterministic local CLI for bounded workflows, content-addressed snapshots, validation, assessment, and approval.",
+    "longDescription": "GoalFlow provides one deterministic local CLI for bounded Goal/Stage/Run workflows, recoverable task records, content-addressed snapshots, validation, assessment, and approval.",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [
       "Workflow",
       "Local state",
+      "Task recovery",
       "Validation"
     ],
     "defaultPrompt": "Use GoalFlow to inspect or advance this project's bounded workflow."

@@ -1,0 +1,6 @@
+.pi-tasks/
+**/.pi-tasks/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+tests/

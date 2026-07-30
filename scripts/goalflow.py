@@ -20,7 +20,10 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
-VERSION = "0.3.0"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import goalflow_tasks
+
+VERSION = "0.4.0"
 SCHEMA_VERSION = 1
 ASSURANCE_GOAL_FORMAT_VERSION = 2
 COMPATIBILITY_FORMAT_LABEL = "legacy-v1"
@@ -2280,6 +2283,69 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
     raise GoalFlowError("unsupported migration action")
 
 
+def validate_task_binding(binding: dict[str, Any], *, allow_legacy_v1: bool = False) -> str | None:
+    """Validate a task association; legacy Goal reads require explicit compatibility mode."""
+    try:
+        root = Path(binding["project_root"]).expanduser().resolve(strict=True)
+        if project_identity(root) != binding["project_root_identity"]:
+            raise GoalFlowError("task binding project-root identity mismatch")
+        runtime = Runtime(root, allow_legacy_v1=allow_legacy_v1)
+        state = runtime.load()
+        if state["runtime_id"] != binding["runtime_id"]:
+            raise GoalFlowError("task binding runtime_id mismatch")
+        goal = runtime.goal(state, binding["goal_id"])
+        stage_id = binding.get("stage_id")
+        run_id = binding.get("run_id")
+        if stage_id is not None and stage_id not in goal["stages"]:
+            raise GoalFlowError(f"task binding Stage is missing: {stage_id}")
+        if run_id is not None:
+            run = goal["runs"].get(run_id)
+            if not isinstance(run, dict) or run.get("stage_id") != stage_id:
+                raise GoalFlowError(f"task binding Run is missing or belongs to another Stage: {run_id}")
+        return None
+    except (GoalFlowError, OSError, KeyError, TypeError, ValueError, RecursionError, MemoryError) as exc:
+        return str(exc)
+
+
+def prepare_task_binding(args: argparse.Namespace) -> dict[str, Any] | None:
+    supplied = [args.goal_id, args.stage_id, args.run_id]
+    if not any(supplied):
+        return None
+    if args.goal_id is None or (args.run_id is not None and args.stage_id is None):
+        raise GoalFlowError("task binding requires --goal-id, and --run-id also requires --stage-id")
+    root = Path(args.project_root).expanduser().resolve(strict=True)
+    allow_legacy = getattr(args, "compatibility_mode", None) == "legacy-v1"
+    runtime = Runtime(root, allow_legacy_v1=allow_legacy)
+    state = runtime.load()
+    binding = {
+        "project_root": str(root),
+        "project_root_identity": project_identity(root),
+        "runtime_id": state["runtime_id"],
+        "goal_id": require_id(args.goal_id, "task goal_id"),
+        "stage_id": require_id(args.stage_id, "task stage_id") if args.stage_id is not None else None,
+        "run_id": require_id(args.run_id, "task run_id") if args.run_id is not None else None,
+    }
+    error = validate_task_binding(binding, allow_legacy_v1=allow_legacy)
+    if error:
+        raise GoalFlowError(error)
+    return binding
+
+
+def command_task(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if not getattr(args, "workspace", None):
+        args.workspace = args.project_root
+    allow_legacy = getattr(args, "compatibility_mode", None) == "legacy-v1"
+    validator = lambda binding: validate_task_binding(binding, allow_legacy_v1=allow_legacy)
+    if args.task_action == "init":
+        args.goalflow_binding = prepare_task_binding(args)
+    try:
+        return goalflow_tasks.dispatch_task(args, validator)
+    except goalflow_tasks.GoalFlowTaskError as exc:
+        raise GoalFlowError(str(exc)) from exc
+    except (OSError, RecursionError, MemoryError) as exc:
+        raise GoalFlowError(f"task operation failed closed: {exc}") from exc
+
+
 def add_assurance_policy_arguments(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
     group = parser.add_mutually_exclusive_group(required=required)
     group.add_argument("--assurance-profile", choices=["paper-review-v1"], help="enable an explicit orthogonal assurance policy profile")
@@ -2287,7 +2353,7 @@ def add_assurance_policy_arguments(parser: argparse.ArgumentParser, *, required:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="goalflow", description="GoalFlow format v2 assurance runtime; legacy-v1 is explicit compatibility only")
+    parser = argparse.ArgumentParser(prog="goalflow", description="GoalFlow workflow runtime and recoverable task records; legacy-v1 is explicit compatibility only")
     parser.add_argument("--project-root", default=".")
     parser.add_argument("--compatibility-mode", choices=["legacy-v1"], help="explicitly permit legacy-v1 Goal reads/mutations for compatibility")
     parser.add_argument("--version", action="version", version=f"GoalFlow {VERSION}")
@@ -2350,6 +2416,7 @@ def build_parser() -> argparse.ArgumentParser:
     for action in ("preflight", "stage", "validate", "cutover", "rollback"):
         item = mig_sub.add_parser(action); item.add_argument("--plan", required=True); item.add_argument("--attestation", required=True)
         if action == "cutover": item.add_argument("--confirm-sha", required=True)
+    goalflow_tasks.add_task_parser(sub)
     return parser
 
 
@@ -2363,16 +2430,25 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "accept": return command_accept(args)
     if args.command == "assurance": return command_assurance(args)
     if args.command == "migrate": return command_migrate(args)
+    if args.command == "task": return command_task(args)
     raise GoalFlowError("unknown command")
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
+        goalflow_tasks.install_signal_handlers()
         result = dispatch(build_parser().parse_args(argv))
-        sys.stdout.buffer.write(canonical_bytes(result))
-        return 0
+        if isinstance(result, tuple):
+            payload, code = result
+        else:
+            payload, code = result, 0
+        sys.stdout.buffer.write(canonical_bytes(payload))
+        return code
     except GoalFlowError as exc:
         sys.stderr.write(f"goalflow: {exc}\n")
+        return 2
+    except (OSError, RecursionError, MemoryError) as exc:
+        sys.stderr.write(f"goalflow: operation failed closed: {exc}\n")
         return 2
 
 

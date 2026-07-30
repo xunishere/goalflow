@@ -1,0 +1,25 @@
+{
+  "name": "goalflow",
+  "version": "0.4.0",
+  "type": "module",
+  "description": "GoalFlow Goal/Stage/Run orchestration and recoverable task records for Pi and Codex",
+  "keywords": ["pi-package", "goalflow", "workflow"],
+  "files": [
+    ".codex-plugin",
+    "README.md",
+    "assets",
+    "docs",
+    "extensions",
+    "scripts/*.py",
+    "skills",
+    "templates"
+  ],
+  "pi": {
+    "extensions": ["./extensions/goalflow.ts"],
+    "skills": ["./skills"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

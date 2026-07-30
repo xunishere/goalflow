@@ -2,6 +2,10 @@
 .DS_Store
 __pycache__/
 *.py[cod]
+node_modules/
+*.tgz
+.pi/npm/
+.pi/git/
 
 # Local GoalFlow and delegated-task state (never commit real task data)
 .codex-runtime/

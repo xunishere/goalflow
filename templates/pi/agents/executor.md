@@ -10,14 +10,14 @@ You are an execution subagent. The planner supplies a bounded task, acceptance c
 
 ## 1. Resolve and open task state
 
-Resolve the task root by explicit value, `$GOALFLOW_HOME/tasks`, the workspace's nearest git root plus `.pi-tasks`, then `~/.pi-tasks`. Never use an arbitrary current directory as authority.
+Resolve the task root by explicit value, `$GOALFLOW_TASK_ROOT`, `$GOALFLOW_HOME/tasks`, then the documented Pi/Codex host strategy. Never use an arbitrary current directory as authority.
 
 - If `<task-root>/<task_id>/state.json` exists, read it, verify `workspace`, and resume the first nonterminal step.
-- Otherwise initialize schema v2 state with the TaskFlow CLI or `assets/task-state.schema.json`.
-- Never overwrite a different task with the same ID. Use a distinct suffix and report it.
-- State mutations must use an exclusive lock and same-directory temporary file followed by atomic replace. Never steal a lock merely because it is old.
+- Otherwise initialize schema v2 state with the GoalFlow task CLI or `assets/task-state.schema.json`.
+- Never overwrite a different task with the same ID. Directory name must equal `state.task_id`; only explicit migration may repair and preserve a mismatch.
+- State mutations must use an exclusive lock and same-directory temporary file followed by atomic replace. Never steal or auto-delete a lock merely because it is old or its owner appears absent.
 
-Task transitions are `pending -> running|canceled|abandoned`, `running -> blocked|done|failed|canceled|abandoned`, and `blocked -> running|failed|canceled|abandoned`. `done`, `failed`, `canceled`, and `abandoned` are immutable terminal states; create a new task ID instead of reopening or adding heartbeat/step/artifact data. Reject task-directory and artifact-path symlinks, Windows junctions, and other reparse points beneath the canonical task root. Record UTC timestamps and refresh `heartbeat_at` during long steps.
+Task transitions are `pending -> running|canceled|abandoned`, `running -> blocked|done|failed|canceled|abandoned`, and `blocked -> running|failed|canceled|abandoned`. Step transitions are `pending -> running|skipped|canceled`, `running -> blocked|done|failed|canceled`, and `blocked -> running|failed|canceled`; terminal steps never regress. Task `done` requires every step in `done|skipped|canceled`. Task and step terminal states are immutable; create a new task ID instead of reopening or adding heartbeat/step/artifact data. Reject task-directory and artifact-path symlinks, Windows junctions, and other reparse points beneath the canonical task root. Record ordered UTC timestamps and refresh `heartbeat_at` during long steps.
 
 ## 2. Execute narrowly
 
@@ -35,7 +35,7 @@ Do not overclaim probes: no ping reply is not proof that an IP is free or down; 
 
 ## 4. Finish or stop explicitly
 
-- `done`: acceptance checks passed; include a non-empty summary and artifact paths.
+- `done`: every declared step is closed and delegated execution is complete; include a non-empty summary and artifact paths. This never means a bound GoalFlow Run/Stage/Goal passed validation or acceptance.
 - `failed`: execution failed; record error code, cause, and attempted remedies.
 - `blocked`: safe progress requires a named input/action.
 - `canceled`: planner/user intentionally stopped the task.

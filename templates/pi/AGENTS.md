@@ -12,24 +12,25 @@
 Do not assume that the process working directory is the task root. Resolve it in this order:
 
 1. explicit `--task-root` / task-root supplied by the planner;
-2. `$GOALFLOW_HOME/tasks`;
-3. `<nearest git root>/.pi-tasks` for the explicit workspace;
-4. `~/.pi-tasks` when no git root exists.
+2. `$GOALFLOW_TASK_ROOT`;
+3. `$GOALFLOW_HOME/tasks`;
+4. an existing host store;
+5. Pi `<nearest git root>/.pi-tasks`, otherwise the documented Codex/compatibility fallback.
 
 Record the selected workspace root, task root, and resolution source in `state.json`. Reject task-directory and artifact-path symlinks, Windows junctions, or other reparse points beneath the canonical task root. Inspect the selected root with:
 
 ```bash
-python scripts/taskflow.py --workspace <workspace> root
+python scripts/goalflow.py task --workspace <workspace> root
 ```
 
 ## Delegation and recovery
 
 - Use a collision-resistant task ID (`topic-purpose`, with a suffix when already present).
-- Initialize before execution and update the current step after every meaningful checkpoint.
+- Initialize before execution and update the current step after every meaningful checkpoint; close every declared step as `done`, `skipped`, or `canceled` before task `done`, and never regress a terminal step.
 - Refresh `heartbeat_at` during long operations.
 - Treat `blocked` as a first-class state: record the observed blocker and one concrete next action. Do not mislabel blocked work as failed or done.
 - On restart, run `status`/`doctor`, read the named task state, verify the workspace identity, and continue only the first unfinished or blocked step.
-- Never mutate or silently reuse a terminal task (`done`, `failed`, `canceled`, or `abandoned`). Create a new task ID for a new attempt; TaskFlow intentionally has no reopen operation.
+- Never mutate or silently reuse a terminal task (`done`, `failed`, `canceled`, or `abandoned`). Create a new task ID for a new attempt; GoalFlow task records intentionally has no reopen operation.
 - The planner tracks only concise conclusions and task paths. Large evidence stays under the task's `artifacts/` directory.
 
 ## Evidence discipline

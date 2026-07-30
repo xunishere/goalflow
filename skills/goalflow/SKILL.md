@@ -1,11 +1,11 @@
 ---
 name: goalflow
-description: Use when a Codex project needs a recoverable multi-Goal workflow with ordered Stages, bounded leaf Runs, exact writer ownership, independent validation, or fail-closed migration from a legacy control plane.
+description: Use when a Pi or Codex project needs recoverable task execution records or a multi-Goal workflow with ordered Stages, bounded Runs, exact writer ownership, independent validation, and fail-closed recovery or migration.
 ---
 
 # GoalFlow
 
-GoalFlow is an orchestration skill, not a scheduler. It keeps mutable workflow data beneath the selected project's `.codex-runtime` and uses the deterministic standard-library CLI at `../../scripts/goalflow.py`. Plugin installation never edits a project, installs agents, or creates hooks.
+GoalFlow is one orchestration product, not a scheduler. It uses the deterministic standard-library CLI at `../../scripts/goalflow.py`: Goal/Stage/Run authority remains beneath the selected project's `.codex-runtime`, while every delegated task has its own `state.json`, `artifacts/`, and safe lock in a host-resolved task store. The same core serves Pi and Codex; package/plugin installation never edits a project, installs agents, or creates hooks.
 
 ## Respond concisely
 
@@ -23,9 +23,17 @@ GoalFlow is an orchestration skill, not a scheduler. It keeps mutable workflow d
 4. Name a Goal explicitly. `selected_goal_id` is only a UI cursor and may be used only when it is unambiguous.
 5. Before each mutation, pass the current `--expected-revision`. Treat revision, hash, lock, containment, and identity failures as blockers.
 
+## Record one recoverable task
+
+Use `goalflow task init|heartbeat|update|step|artifact|status|doctor|migrate` (invoke the Python script directly when no shell wrapper named `goalflow` is installed). Pi defaults to the nearest Git root's `.pi-tasks`; Codex uses `.codex-runtime/tasks` only after verifying a valid runtime index and project identity, otherwise it safely falls back to project `.pi-tasks`. Prefer explicit `--task-root` for automation and every migration apply. `GOALFLOW_TASK_ROOT`, then `GOALFLOW_HOME/tasks`, override host discovery.
+
+Bind a task at creation with `--goal-id`, optional `--stage-id`, and optional `--run-id`. GoalFlow validates the referenced runtime graph and records the project/runtime identity; legacy-v1 binding requires global `--compatibility-mode legacy-v1`. A task becoming `done` requires all declared steps in `done|skipped|canceled` and is execution bookkeeping only: it never creates a Run Result, passes validation, succeeds a Stage, completes a Goal, or supplies assessment/approval. Use the GoalFlow acceptance flow below for those decisions.
+
+Each task directory and every state/lock/artifact path component must be a normal non-reparse entry, and non-migration commands require directory/state identity equality. Never reopen a terminal task or regress a terminal step; create a new task ID. Use `doctor` for stale heartbeat, schema, association, resource, artifact drift/orphan, and held/malformed/unsafe lock findings; never auto-delete a lock. Existing schema-v2 task records remain readable; use dry-run `task migrate` and review its exact-byte-guarded durable backup before apply.
+
 ## Orchestrate one bounded Run
 
-Read [contract.md](references/contract.md), [runtime-layout.md](references/runtime-layout.md), [roles.md](references/roles.md), and [assurance.md](references/assurance.md). Prepare one Run with one observable objective, a bounded manifest, exact inputs and outputs, authority, constraints, checks, and a leaf role. Use an available Codex native agent whose capability matches the profile; GoalFlow does not auto-install or dispatch custom agents.
+Read [contract.md](references/contract.md), [runtime-layout.md](references/runtime-layout.md), [roles.md](references/roles.md), and [assurance.md](references/assurance.md). Prepare one Run with one observable objective, a bounded manifest, exact inputs and outputs, authority, constraints, checks, and a leaf role. Use an available host-native agent whose capability matches the profile; GoalFlow does not auto-install or dispatch custom agents.
 
 For a writer, acquire the repository writer slot with the same Goal/Stage/Run identity and exact sorted targets before starting. New Goals are always assurance format 2. Legacy Goals exist only through explicit compatibility/migration and retain the distinct Validator Run and `accept record` path.
 
@@ -43,7 +51,7 @@ Read [migration.md](references/migration.md) before any legacy operation. Migrat
 
 ## Boundaries
 
-- No daemon, queue, dispatcher, watchdog, MCP server, invented hook, or Claude compatibility layer.
+- No daemon, queue, dispatcher, watchdog, MCP server, invented hook, second workflow product, or alternate branded CLI.
 - No automatic writes to `AGENTS.md`, `.codex/agents`, or business files.
 - No mutation outside `.codex-runtime` except exact paths in a separately confirmed migration or Executor Run.
 - Detailed evidence belongs in the Run artifact root; bounded control records remain small.
