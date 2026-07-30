@@ -76,9 +76,13 @@ python3 scripts/goalflow.py --project-root /path/to/project init apply \
   --plan /tmp/goalflow-init.json --confirm-sha <plan_sha256>
 ```
 
-The existing `.codex-runtime` format and commands remain compatible. Every mutation uses `--expected-revision` and fails closed on stale state, drift, identity mismatch, unsafe paths, secrets, or lock anomalies. `inspect`, `validate`, `list-goals`, and `recover` are bounded reads.
+The existing `.codex-runtime` format and commands remain compatible. Every mutation uses `--expected-revision` and fails closed on stale state, drift, identity mismatch, unsafe paths, secrets, or lock anomalies. If `plan/orchestration/state.json` exists, initialization refuses to create a second authority. An initialized runtime also fails closed unless that exact legacy checkpoint is hash-bound by an active or incident migration; Codex task-root discovery applies the same guard.
+
+`inspect`, `validate`, `list-goals`, `recover`, and `outputs --goal-id <id>` are read operations. Plain `recover` retains the pre-0.4 response fields and action values. `recover --compact` adds the 16 KiB versioned view: it reports one current Run only when unambiguous and emits a terminal handoff capsule recommending a new Pi/Codex task or session. `outputs` exposes only project deliverables from the current policy-accepted assurance snapshot; legacy-v1 uses its explicit independent acceptance record. It returns pages capped at 32 KiB with `--offset`/`--limit`; every page after the first must repeat the prior page's `view_digest`, so a changed accepted view fails closed instead of duplicating or skipping entries. Inputs, run artifacts, claimed evidence, logs, and object-store paths are excluded.
 
 New Goals use assurance format 2 and the built-in `paper-review-v1` policy unless an explicit content-addressed custom policy is supplied. Required validation, immutable snapshots, advisory assessment, and final human self-attestation remain the success authority. A caller-written passed check or completed task cannot bypass these gates. Legacy GoalFlow v1 remains behind explicit compatibility and migration entry points.
+
+Keep homogeneous micro-fixes with one observable objective, one exact target set, and shared checks in one Executor Run. Format 2 keeps this as orchestration guidance rather than adding a second batch schema; validation, snapshot, assessment, and approval remain the authoritative gates.
 
 See `skills/goalflow/references/` for the runtime contract, roles, assurance, layout, and legacy control-plane migration boundary.
 

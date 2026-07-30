@@ -21,3 +21,11 @@ Persisted file paths use normalized POSIX `/` spelling; record/schema structure 
 Directory fsync errors propagate except for the narrow Windows errors identifying unsupported directory open/fsync operations; those cases remain best-effort. The mutation mutex has no expiry. A malformed, mismatched, or existing mutex blocks writes. Recovery never reconstructs authority by scanning object, artifact, migration, or business directories.
 
 Initialization is two phase. `init plan` emits canonical proposed bytes and a SHA-256. `init apply` requires the saved plan and confirmation digest, refuses an existing runtime/symlink target, and publishes atomically.
+
+The runtime keeps three planes distinct:
+
+1. Active authority is `state.json` plus exactly the immutable objects it names.
+2. Accepted human-facing output is the byte-bounded, paginated `outputs` projection of policy-accepted project deliverables.
+3. Archived evidence is the retained Run, artifact, and historical object data available only through explicit audit references.
+
+`plan/orchestration/state.json` is a recognized legacy authority. Its presence blocks initialization. Alongside `.codex-runtime`, it is allowed only when the active/incident migration binding names that exact path and its current hash; missing binding, drift, symlink/reparse aliases, or unsafe file types fail closed. Codex task-store discovery performs the same authority check before trusting `.codex-runtime/tasks`.

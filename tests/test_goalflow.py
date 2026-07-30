@@ -176,6 +176,117 @@ class GoalFlowContractTests(unittest.TestCase):
             validation = self.run_cli(root, "validate")
             self.assertEqual(validation["goals_validated"], 1)
 
+    def test_recognized_legacy_authority_requires_exact_migration_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "plan" / "orchestration" / "state.json"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text('{"legacy":true}\n', encoding="utf-8")
+            failed = self.run_cli(root, "init", "plan", "--runtime-id", "test-runtime", expected=2)
+            self.assertIn("recognized legacy authority", failed["stderr"])
+            self.assertFalse((root / ".codex-runtime").exists())
+
+            legacy.unlink()
+            self.initialize(root)
+            legacy.write_text('{"legacy":"tombstoned"}\n', encoding="utf-8")
+            failed = self.run_cli(root, "inspect", expected=2)
+            self.assertIn("dual control planes", failed["stderr"])
+            valid, _ = gf.goalflow_tasks.valid_codex_runtime(root)
+            self.assertFalse(valid)
+
+            state_path = root / ".codex-runtime" / "state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["migration"] = {
+                "status": "active",
+                "authority_binding": {
+                    "migration_id": "legacy-cutover",
+                    "plan_sha256": "0" * 64,
+                    "paths": [{
+                        "path": "plan/orchestration/state.json",
+                        "sha256": gf.sha256_file(legacy),
+                    }],
+                },
+                "mutation_count_since_cutover": 0,
+            }
+            state_path.write_bytes(gf.canonical_bytes(state))
+            self.assertEqual(self.run_cli(root, "inspect")["runtime_id"], "test-runtime")
+            valid, detail = gf.goalflow_tasks.valid_codex_runtime(root)
+            self.assertTrue(valid, detail)
+            with patch.object(gf.os, "supports_dir_fd", set()):
+                with self.assertRaisesRegex(gf.GoalFlowError, "lacks secure dir_fd"):
+                    gf.secure_bound_file_digest(root, "plan/orchestration/state.json")
+                with self.assertRaisesRegex(gf.goalflow_tasks.GoalFlowTaskError, "lacks secure dir_fd"):
+                    gf.goalflow_tasks.secure_regular_file_sha256(root, "plan/orchestration/state.json")
+
+            same_content = root / "same-content-legacy.json"
+            same_content.write_bytes(legacy.read_bytes())
+            legacy.unlink()
+            try:
+                legacy.symlink_to(same_content)
+            except OSError:
+                legacy.write_bytes(same_content.read_bytes())
+            else:
+                failed = self.run_cli(root, "inspect", expected=2)
+                self.assertRegex(failed["stderr"], "symlink|reparse|securely hash")
+                valid, _ = gf.goalflow_tasks.valid_codex_runtime(root)
+                self.assertFalse(valid)
+                legacy.unlink()
+                legacy.write_bytes(same_content.read_bytes())
+
+            legacy.write_text('{"legacy":"drifted"}\n', encoding="utf-8")
+            failed = self.run_cli(root, "inspect", expected=2)
+            self.assertIn("binding drift", failed["stderr"])
+            valid, _ = gf.goalflow_tasks.valid_codex_runtime(root)
+            self.assertFalse(valid)
+
+    def test_recovery_refuses_to_guess_between_actionable_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.initialize(root)
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "g", "--objective", "bounded", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "impl", "--kind", "implementation", "--expected-revision", "1")
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "impl", "--expected-revision", "2")
+            for offset, run_id in enumerate(("one", "two"), start=3):
+                manifest = self.empty_manifest(root, "g", "impl", run_id)
+                self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", run_id, "--objective", run_id, "--profile", "Executor", "--actor-id", f"actor-{run_id}", "--manifest", str(manifest), "--expected-revision", str(offset))
+            recovery = self.run_cli(root, "recover", "--goal-id", "g", "--compact")
+            self.assertEqual(recovery["unfinished_run_ids"], ["one", "two"])
+            self.assertIsNone(recovery["current_run"])
+            self.assertEqual(recovery["next_action"], "resolve_run_ambiguity")
+            self.assertIn("ambiguous_actionable_runs:2", recovery["blockers"])
+
+    def test_bounded_recovery_view_counts_utf8_bytes(self):
+        with self.assertRaises(gf.GoalFlowError):
+            gf.bounded_view({"value": "界" * 6000}, label="fixture")
+
+    def test_outputs_pages_legal_long_paths_within_byte_budget(self):
+        entries = [
+            {"goal_id": "g", "path": f"{index:03d}/" + ("😀" * 4092), "sha256": "0" * 64, "bytes": 1}
+            for index in range(10)
+        ]
+        first = gf.paginated_outputs("g", "completed", entries, offset=0, limit=10)
+        self.assertTrue(first["has_more"])
+        self.assertGreater(first["count"], 0)
+        self.assertLess(first["count"], len(entries))
+        self.assertLessEqual(len(gf.canonical_bytes(first)), gf.MAX_OUTPUT_PAGE_BYTES)
+        with self.assertRaisesRegex(gf.GoalFlowError, "require --view-digest"):
+            gf.paginated_outputs("g", "completed", entries, offset=first["next_offset"], limit=10)
+        second = gf.paginated_outputs(
+            "g", "completed", entries,
+            offset=first["next_offset"], limit=10,
+            expected_view_digest=first["view_digest"],
+        )
+        self.assertGreater(second["count"], 0)
+        self.assertLessEqual(len(gf.canonical_bytes(second)), gf.MAX_OUTPUT_PAGE_BYTES)
+        changed = [*entries]
+        changed[-1] = {**changed[-1], "sha256": "1" * 64}
+        with self.assertRaisesRegex(gf.GoalFlowError, "view changed"):
+            gf.paginated_outputs(
+                "g", "completed", changed,
+                offset=first["next_offset"], limit=10,
+                expected_view_digest=first["view_digest"],
+            )
+
     def test_writer_lock_exact_targets_and_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -197,6 +308,9 @@ class GoalFlowContractTests(unittest.TestCase):
             self.assertIn("exactly match", mismatch["stderr"])
             self.run_cli(root, "lock", "acquire", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--target", "build\\output.txt", "--expected-revision", "4")
             self.assertEqual(self.run_cli(root, "inspect")["writer_slot"]["targets"], ["build/output.txt"])
+            compatible_recovery = self.run_cli(root, "recover", "--goal-id", "g")
+            self.assertEqual(compatible_recovery["writer_slot"]["targets"], ["build/output.txt"])
+            self.assertEqual(compatible_recovery["next_action"], "reconcile_writer")
             self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--expected-revision", "5")
             result = {"schema_version": 1, "record_type": "goalflow_run_result", "goal_id": "g", "stage_id": "impl", "run_id": "exec", "status": "needs_review", "summary": ["done"], "findings": [], "artifacts": [], "blockers": [], "checks": [{"id": "unit", "status": "passed", "exit_code": 0, "evidence_ref": "log"}], "next_step": "validate"}
             result_path = root / "result.json"; result_path.write_text(json.dumps(result), encoding="utf-8")
@@ -251,7 +365,7 @@ class GoalFlowContractTests(unittest.TestCase):
             self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "validation", "--expected-revision", "2")
             failed = self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "validation", "--status", "succeeded", "--expected-revision", "3", expected=2)
             self.assertIn("distinct accepted Validator", failed["stderr"])
-            recovery = self.run_cli(root, "recover", "--goal-id", "g")
+            recovery = self.run_cli(root, "recover", "--goal-id", "g", "--compact")
             self.assertEqual(recovery["goal_status"], "active")
 
     def test_distinct_accepted_validator_allows_completion(self):
@@ -259,22 +373,31 @@ class GoalFlowContractTests(unittest.TestCase):
             root = Path(directory)
             self.initialize(root)
             self.run_cli(root, "goal", "create-legacy", "--goal-id", "g", "--objective", "bounded", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
-            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "validation", "--kind", "validation", "--expected-revision", "1")
-            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "validation", "--expected-revision", "2")
-            subject_manifest = self.empty_manifest(root, "g", "validation", "subject")
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "implementation", "--kind", "implementation", "--expected-revision", "1")
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "implementation", "--expected-revision", "2")
+            subject_manifest = self.empty_manifest(root, "g", "implementation", "subject")
+            subject_payload = json.loads(subject_manifest.read_text(encoding="utf-8"))
+            subject_payload["outputs"] = [{"path": "accepted/report.md", "kind": "project_deliverable"}]
+            subject_manifest.write_text(json.dumps(subject_payload), encoding="utf-8")
+            self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "implementation", "--run-id", "subject", "--objective", "subject work", "--profile", "Executor", "--actor-id", "actor-a", "--manifest", str(subject_manifest), "--expected-revision", "3")
+            self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "implementation", "--run-id", "subject", "--expected-revision", "4")
+            subject_result = self.write_result(root, "implementation", "subject", "needs_review")
+            self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "implementation", "--run-id", "subject", "--result", str(subject_result), "--expected-revision", "5")
+            self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "implementation", "--status", "succeeded", "--expected-revision", "6")
+
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "validation", "--kind", "validation", "--expected-revision", "7")
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "validation", "--expected-revision", "8")
             validator_manifest = self.empty_manifest(root, "g", "validation", "validator")
-            self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "validation", "--run-id", "subject", "--objective", "subject work", "--profile", "Executor", "--actor-id", "actor-a", "--manifest", str(subject_manifest), "--expected-revision", "3")
-            self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "validation", "--run-id", "validator", "--objective", "validate subject", "--profile", "Validator", "--actor-id", "actor-b", "--manifest", str(validator_manifest), "--verifies-run-id", "subject", "--expected-revision", "4")
-            self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "validation", "--run-id", "subject", "--expected-revision", "5")
-            subject_result = self.write_result(root, "validation", "subject", "needs_review")
-            self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "validation", "--run-id", "subject", "--result", str(subject_result), "--expected-revision", "6")
-            self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "validation", "--run-id", "validator", "--expected-revision", "7")
+            self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "validation", "--run-id", "validator", "--objective", "validate subject", "--profile", "Validator", "--actor-id", "actor-b", "--manifest", str(validator_manifest), "--verifies-run-id", "subject", "--expected-revision", "9")
+            self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "validation", "--run-id", "validator", "--expected-revision", "10")
             validator_result = self.write_result(root, "validation", "validator", "succeeded", verifies_run_id="subject", verdict="accept")
-            self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "validation", "--run-id", "validator", "--result", str(validator_result), "--expected-revision", "8")
-            self.run_cli(root, "accept", "record", "--goal-id", "g", "--validator-run-id", "validator", "--subject-run-id", "subject", "--verdict", "accept", "--expected-revision", "9")
-            self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "validation", "--status", "succeeded", "--expected-revision", "10")
-            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "completed", "--kind", "completed", "--expected-revision", "11")
-            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "completed", "--expected-revision", "12")
+            self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "validation", "--run-id", "validator", "--result", str(validator_result), "--expected-revision", "11")
+            self.run_cli(root, "accept", "record", "--goal-id", "g", "--validator-run-id", "validator", "--subject-run-id", "subject", "--verdict", "accept", "--expected-revision", "12")
+            outputs = self.run_cli(root, "outputs", "--goal-id", "g")
+            self.assertEqual([item["path"] for item in outputs["outputs"]], ["accepted/report.md"])
+            self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "validation", "--status", "succeeded", "--expected-revision", "13")
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "completed", "--kind", "completed", "--expected-revision", "14")
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "completed", "--expected-revision", "15")
             self.assertEqual(self.run_cli(root, "recover", "--goal-id", "g")["goal_status"], "completed")
 
     def prepare_assured_delivery(self, root: Path, *, record_validation: bool = True, create_snapshot: bool = True, include_input: bool = False, claimed_artifact: bool = False) -> tuple[str, int]:
@@ -351,7 +474,31 @@ class GoalFlowContractTests(unittest.TestCase):
             self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 1))
             self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "done", "--kind", "completed", "--expected-revision", str(revision + 2))
             self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "done", "--expected-revision", str(revision + 3))
-            self.assertEqual(self.run_cli(root, "recover", "--goal-id", "g")["goal_status"], "completed")
+            recovery = self.run_cli(root, "recover", "--goal-id", "g", "--compact")
+            self.assertEqual(recovery["goal_status"], "completed")
+            self.assertEqual(recovery["next_action"], "start_new_host_task")
+            self.assertIsNone(recovery["current_run"])
+            self.assertLessEqual(len(gf.canonical_bytes(recovery)), gf.MAX_RECOVERY_BYTES)
+            self.assertNotIn(".codex-runtime/artifacts", json.dumps(recovery))
+
+    def test_outputs_uses_only_approved_v2_snapshot_deliverables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshot, revision = self.prepare_assured_delivery(root, include_input=True, claimed_artifact=True)
+            assessment = self.assessment_record(root, snapshot)
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(assessment), "--expected-revision", str(revision))
+            approval = self.approval_record(root, snapshot)
+            self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 1))
+
+            view = self.run_cli(root, "outputs", "--goal-id", "g")
+            self.assertEqual([item["path"] for item in view["outputs"]], ["paper.md"])
+            self.assertEqual(view["outputs"][0]["sha256"], gf.sha256_file(root / "paper.md"))
+            self.assertEqual((view["count"], view["total"], view["has_more"]), (1, 1, False))
+            self.assertLessEqual(len(gf.canonical_bytes(view)), gf.MAX_OUTPUT_PAGE_BYTES)
+
+            (root / "paper.md").write_text("drifted after approval\n", encoding="utf-8")
+            failed = self.run_cli(root, "outputs", "--goal-id", "g", expected=2)
+            self.assertIn("snapshot files changed", failed["stderr"])
 
     def test_assurance_rejects_empty_dummy_and_premature_validation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -689,14 +836,15 @@ class GoalFlowContractTests(unittest.TestCase):
                 self.assertRegex(failed["stderr"], "symlink/junction/reparse")
 
     def test_fsync_dir_only_suppresses_explicit_windows_unsupported_errors(self):
+        current = Path(".")
         with patch.object(gf.os, "open", side_effect=OSError(errno.EIO, "I/O failure")):
             with self.assertRaises(OSError):
-                gf.fsync_dir(Path("."))
+                gf.fsync_dir(current)
         with patch.object(gf.os, "name", "nt"), patch.object(gf.os, "open", side_effect=OSError(errno.EACCES, "directory open unsupported")):
-            gf.fsync_dir(Path("."))
+            gf.fsync_dir(current)
         with patch.object(gf.os, "open", return_value=99), patch.object(gf.os, "fsync", side_effect=OSError(errno.EIO, "sync failure")), patch.object(gf.os, "close"):
             with self.assertRaises(OSError):
-                gf.fsync_dir(Path("."))
+                gf.fsync_dir(current)
 
     def test_unchanged_successor_snapshot_is_rejected_without_revision(self):
         with tempfile.TemporaryDirectory() as directory:

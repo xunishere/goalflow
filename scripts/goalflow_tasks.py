@@ -11,15 +11,18 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from contextlib import AbstractContextManager
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Dict, Optional
+
+UTC = timezone.utc
 
 SCHEMA_VERSION = 2
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -58,6 +61,7 @@ MAX_DOCTOR_ARTIFACT_DIRECTORIES = 1000
 MAX_DOCTOR_HASH_BYTES = 256 * 1024 * 1024
 MAX_FINDINGS = 5000
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+LEGACY_AUTHORITY_PATHS = ("plan/orchestration/state.json",)
 RFC3339_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
@@ -74,7 +78,7 @@ WORKSPACE_RESOLUTIONS = {
 GOALFLOW_BINDING_KEYS = {
     "project_root", "project_root_identity", "runtime_id", "goal_id", "stage_id", "run_id",
 }
-BindingValidator = Callable[[dict[str, Any]], str | None]
+BindingValidator = Callable[[Dict[str, Any]], Optional[str]]
 _ACTIVE_LOCKS: dict[Path, str] = {}
 _SIGNAL_HANDLERS_INSTALLED = False
 REQUIRED_STEP_KEYS = {
@@ -300,7 +304,7 @@ def install_signal_handlers() -> None:
     _SIGNAL_HANDLERS_INSTALLED = True
 
 
-class TaskLock(AbstractContextManager["TaskLock"]):
+class TaskLock(AbstractContextManager):
     """Exclusive mkdir lock. It has no lease and is never stolen based on age."""
 
     def __init__(self, task_dir: Path, timeout: float = 2.0):
@@ -361,6 +365,89 @@ def find_git_root(start: Path) -> Path | None:
     return Path(result.stdout.strip()).resolve()
 
 
+def recognized_legacy_authorities(project: Path) -> list[str]:
+    """Recognize exact legacy checkpoints while rejecting links/reparse points in their path."""
+    root = project.resolve(strict=True)
+    recognized: list[str] = []
+    for relative in LEGACY_AUTHORITY_PATHS:
+        cursor = root
+        missing = False
+        parts = PurePosixPath(relative).parts
+        for index, part in enumerate(parts):
+            cursor = cursor / part
+            try:
+                metadata = cursor.lstat()
+            except FileNotFoundError:
+                missing = True
+                break
+            except OSError as exc:
+                raise GoalFlowTaskError(f"cannot inspect legacy authority path {cursor}: {exc}") from exc
+            if stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+                raise GoalFlowTaskError(f"legacy authority path is a symlink/junction/reparse point: {cursor}")
+            if index < len(parts) - 1 and not stat.S_ISDIR(metadata.st_mode):
+                raise GoalFlowTaskError(f"legacy authority ancestor is not a directory: {cursor}")
+            if index == len(parts) - 1 and not stat.S_ISREG(metadata.st_mode):
+                raise GoalFlowTaskError(f"legacy authority is not a regular file: {cursor}")
+        if not missing:
+            recognized.append(relative)
+    return recognized
+
+
+def secure_regular_file_sha256(root: Path, relative: str) -> str:
+    """Hash a recognized regular file through no-follow handles where the platform supports them."""
+    root_real = root.resolve(strict=True)
+    parts = PurePosixPath(relative).parts
+    directory_descriptors: list[int] = []
+    descriptor: int | None = None
+    try:
+        directory_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if os.open not in getattr(os, "supports_dir_fd", set()):
+            raise GoalFlowTaskError("platform lacks secure dir_fd path traversal for legacy authority verification")
+        current = os.open(root_real, directory_flags)
+        directory_descriptors.append(current)
+        for part in parts[:-1]:
+            current = os.open(part, directory_flags, dir_fd=current)
+            observed = os.fstat(current)
+            if not stat.S_ISDIR(observed.st_mode) or bool(getattr(observed, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+                raise GoalFlowTaskError(f"legacy authority ancestor is unsafe: {relative}")
+            directory_descriptors.append(current)
+        descriptor = os.open(parts[-1], file_flags, dir_fd=current)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or bool(getattr(before, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+            raise GoalFlowTaskError(f"legacy authority is not a regular non-reparse file: {relative}")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        if total != before.st_size or any(
+            getattr(before, name, None) != getattr(after, name, None)
+            for name in ("st_dev", "st_ino", "st_size", "st_mtime_ns")
+        ):
+            raise GoalFlowTaskError(f"legacy authority changed while being observed: {relative}")
+        return digest.hexdigest()
+    except GoalFlowTaskError:
+        raise
+    except OSError as exc:
+        raise GoalFlowTaskError(f"cannot securely hash legacy authority {relative}: {exc}") from exc
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        for directory_descriptor in reversed(directory_descriptors):
+            try:
+                os.close(directory_descriptor)
+            except OSError:
+                pass
+
+
 def valid_codex_runtime(project: Path) -> tuple[bool, str]:
     """Recognize only a verified GoalFlow runtime; a stray directory has no storage authority."""
     runtime = project / ".codex-runtime"
@@ -413,6 +500,19 @@ def valid_codex_runtime(project: Path) -> tuple[bool, str]:
             for item in paths:
                 if not isinstance(item, dict) or set(item) != {"path", "sha256"} or not isinstance(item.get("path"), str) or utf8_length(item["path"]) > MAX_PATH_LENGTH or re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256"))) is None:
                     return False, "runtime migration path verification failed"
+        legacy = recognized_legacy_authorities(project)
+        if legacy:
+            if migration["status"] not in {"active", "incident"} or not isinstance(binding, dict):
+                return False, "dual control planes detected"
+            bound = {
+                item["path"]: item["sha256"]
+                for item in binding["paths"]
+                if isinstance(item, dict) and isinstance(item.get("path"), str)
+            }
+            for relative in legacy:
+                expected = bound.get(relative)
+                if expected is None or secure_regular_file_sha256(project, relative) != expected:
+                    return False, "legacy authority binding is missing or drifted"
         selected = state.get("selected_goal_id")
         if selected is not None and (not isinstance(selected, str) or ID_RE.fullmatch(selected) is None or selected not in goals):
             return False, "runtime selected Goal verification failed"

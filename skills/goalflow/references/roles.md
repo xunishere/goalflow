@@ -12,6 +12,8 @@
 
 Profiles describe capabilities, not installed identities. GoalFlow does not add custom agent files or authenticate a process. Leaves stay within the Manifest, do not re-delegate, and return bounded records.
 
+An Executor should own one homogeneous bounded implementation Run: one observable objective, one exact target set, and shared checks. Small corrections found before validation remain in that Run; a new Run is reserved for a materially different attempt or rework after an actual revise decision. This grouping is workflow guidance and adds no alternate batch record to the strict format-2 schemas.
+
 ## Assurance actors
 
 Assurance roles are records, not authenticated capability profiles:

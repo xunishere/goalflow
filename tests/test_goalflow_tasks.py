@@ -15,9 +15,11 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
+
+UTC = timezone.utc
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -472,7 +474,7 @@ class GoalFlowTaskTests(unittest.TestCase):
             valid, detail = tf.valid_codex_runtime(project)
             self.assertTrue(valid, detail)
             selected, source = tf.resolve_task_root(None, str(project), "codex")
-            self.assertEqual((selected, source), (runtime / "tasks", "codex"))
+            self.assertEqual((selected, source), ((runtime / "tasks").resolve(), "codex"))
 
     def test_runtime_authority_tree_is_byte_identical_across_task_completion(self):
         with tempfile.TemporaryDirectory() as directory:

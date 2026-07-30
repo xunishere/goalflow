@@ -4,6 +4,8 @@ GoalFlow v1 migrates only completed or explicitly quiesced legacy snapshots. The
 
 The caller supplies a bounded plan naming the sole legacy checkpoint, its referenced active records, control and repository locks, routing files, known mutators, and any outputs that determine recovery. GoalFlow never discovers this set by repository scan. Unknown actors, running work, active or ambiguous locks, incomplete inventory, missing confirmation, and uncertain reads are refused.
 
+One narrow presence guard is explicit: `plan/orchestration/state.json` is recognized as a legacy checkpoint. It blocks `init`; if `.codex-runtime` also exists, ordinary runtime use and Codex task-root discovery require an active or incident migration binding for that exact regular-file path and hash. Verification walks no-follow directory/file descriptors and checks one file handle before and after hashing; platforms without safe `dir_fd` traversal fail closed. This detects a second control plane but does not infer the caller's migration inventory.
+
 `migrate attest-quiescence` creates canonical plan-bound JSON. It is an operational assertion, not a lease or proof. Any change in the bound set invalidates it. Completed snapshots also require attestation.
 
 H1 is computed before staging. H2 recomputes the identical ordered path/size/hash set after replacement bytes are prepared. H2 drift aborts before publication. A stale write after H2 is the disclosed non-fenced window; post-publication binding checks create an incident block rather than accepting affected work.
