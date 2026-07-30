@@ -63,7 +63,7 @@ python3 scripts/goalflow.py task --task-root /path/to/copied-store migrate
 python3 scripts/goalflow.py task --task-root /path/to/copied-store migrate --apply
 ```
 
-See [architecture](docs/architecture.md), [task records](docs/task-records.md), [task migration](docs/task-migration.md), and [Pi usage](docs/pi.md).
+See [architecture](docs/architecture.md), the [AI Orchestration Roadmap](docs/ai-orchestration-roadmap.md), [task records](docs/task-records.md), [task migration](docs/task-migration.md), and [Pi usage](docs/pi.md).
 
 ## Goal/Stage/Run runtime
 
