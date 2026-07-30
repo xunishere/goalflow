@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/goal-snapshot.schema.json",
+  "title": "GoalFlow Immutable Goal Snapshot",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "record_type", "goal_id", "policy_sha256", "supersedes_snapshot_sha256", "runs", "files", "limits"],
+  "properties": {
+    "schema_version": {"const": 1}, "record_type": {"const": "goalflow_goal_snapshot"}, "goal_id": {"$ref": "#/$defs/id"},
+    "policy_sha256": {"$ref": "#/$defs/hash"}, "supersedes_snapshot_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/hash"}]},
+    "runs": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "object", "additionalProperties": false, "required": ["run_id", "stage_id", "manifest_ref", "manifest_sha256", "result_ref", "result_sha256"], "properties": {"run_id": {"$ref": "#/$defs/id"}, "stage_id": {"$ref": "#/$defs/id"}, "manifest_ref": {"type": "string", "pattern": "^objects/sha256/[0-9a-f]{64}\\.json$"}, "manifest_sha256": {"$ref": "#/$defs/hash"}, "result_ref": {"type": "string", "pattern": "^objects/sha256/[0-9a-f]{64}\\.json$"}, "result_sha256": {"$ref": "#/$defs/hash"}}}},
+    "files": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": true, "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256", "bytes", "sources", "roles"], "properties": {"path": {"$ref": "#/$defs/path"}, "sha256": {"$ref": "#/$defs/hash"}, "bytes": {"type": "integer", "minimum": 0, "maximum": 16777216}, "sources": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}}, "roles": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["manifest_input", "project_deliverable", "run_artifact", "claimed_artifact"]}}}}},
+    "limits": {"type": "object", "additionalProperties": false, "required": ["max_files", "max_single_file_bytes", "max_total_bytes"], "properties": {"max_files": {"const": 100}, "max_single_file_bytes": {"const": 16777216}, "max_total_bytes": {"const": 67108864}}}
+  },
+  "$defs": {"id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"}, "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "path": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)(?:\\.{1,2})(?:/|$))(?!.*:)(?!.*[\\u0000-\\u001f])(?!.*[. ](?:/|$))(?!.*(?:^|/)(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[Cc][Oo][Mm][0-9]+|[Ll][Pp][Tt][0-9]+)(?:\\.[^/]*)?(?:/|$))(?!.*\\/$).+$", "$comment": "Persisted paths use POSIX '/' only. Secret/private-key refusal is a separate CLI scoped-path policy."}}
+}

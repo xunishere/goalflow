@@ -2,20 +2,20 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://goalflow.local/schemas/run-manifest.schema.json",
   "title": "GoalFlow Run Manifest",
+  "$comment": "CLI-only cross-field constraints additionally require sorted/case-fold-unique paths, input byte/count totals within limits, and artifact_root IDs equal goal_id/stage_id/run_id.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "record_type", "goal_id", "stage_id", "run_id", "project_root_identity", "artifact_root", "limits", "inputs", "outputs", "forbidden", "context_exception"],
   "properties": {
     "schema_version": {"const": 1},
     "record_type": {"const": "goalflow_run_manifest"},
-    "goal_id": {"type": "string"},
-    "stage_id": {"type": "string"},
-    "run_id": {"type": "string"},
+    "goal_id": {"$ref": "#/$defs/id"},
+    "stage_id": {"$ref": "#/$defs/id"},
+    "run_id": {"$ref": "#/$defs/id"},
     "project_root_identity": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-    "artifact_root": {"type": "string"},
+    "artifact_root": {"allOf": [{"$ref": "#/$defs/path"}, {"type": "string", "pattern": "^\\.codex-runtime/artifacts/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"}]},
     "limits": {
-      "type": "object",
-      "additionalProperties": false,
+      "type": "object", "additionalProperties": false,
       "required": ["max_files", "max_total_bytes"],
       "properties": {
         "max_files": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -23,35 +23,36 @@
       }
     },
     "inputs": {
-      "type": "array",
-      "uniqueItems": true,
+      "type": "array", "maxItems": 100, "uniqueItems": true,
       "items": {
-        "type": "object",
-        "additionalProperties": false,
+        "type": "object", "additionalProperties": false,
         "required": ["path", "sha256", "bytes", "reason"],
         "properties": {
-          "path": {"type": "string"},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "bytes": {"type": "integer", "minimum": 0},
-          "reason": {"type": "string", "minLength": 1},
+          "path": {"$ref": "#/$defs/path"},
+          "sha256": {"$ref": "#/$defs/hash"},
+          "bytes": {"type": "integer", "minimum": 0, "maximum": 10485760},
+          "reason": {"type": "string", "minLength": 1, "maxLength": 2000},
           "locator": {"type": "object"}
         }
       }
     },
     "outputs": {
-      "type": "array",
-      "uniqueItems": true,
+      "type": "array", "maxItems": 100, "uniqueItems": true,
       "items": {
-        "type": "object",
-        "additionalProperties": false,
+        "type": "object", "additionalProperties": false,
         "required": ["path", "kind"],
         "properties": {
-          "path": {"type": "string"},
+          "path": {"$ref": "#/$defs/path"},
           "kind": {"enum": ["project_deliverable", "run_artifact"]}
         }
       }
     },
-    "forbidden": {"type": "array", "items": {"type": "string"}},
+    "forbidden": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
     "context_exception": {"type": ["object", "null"]}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)(?:\\.{1,2})(?:/|$))(?!.*:)(?!.*[\\u0000-\\u001f])(?!.*[. ](?:/|$))(?!.*(?:^|/)(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[Cc][Oo][Mm][0-9]+|[Ll][Pp][Tt][0-9]+)(?:\\.[^/]*)?(?:/|$))(?!.*\\/$).+$", "$comment": "Persisted paths use POSIX '/' only. Secret/private-key refusal is a separate CLI scoped-path policy."}
   }
 }

@@ -5,23 +5,57 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
-VERSION = "0.1.0"
+VERSION = "0.3.0"
 SCHEMA_VERSION = 1
+ASSURANCE_GOAL_FORMAT_VERSION = 2
+COMPATIBILITY_FORMAT_LABEL = "legacy-v1"
 MAX_JSON_BYTES = 262_144
 MAX_RESULT_BYTES = 16_384
-ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SECRET_PARTS = {".env", ".apikey", "credential", "credentials", "secret", "secrets", "token", "tokens"}
+MAX_SINGLE_SCOPED_FILE_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_SNAPSHOT_BYTES = 64 * 1024 * 1024
+MAX_VALIDATION_EVIDENCE_BYTES = 32 * 1024 * 1024
+MAX_VALIDATION_OUTPUT_BYTES = 1024 * 1024
+MAX_VALIDATION_ARGS = 64
+MAX_VALIDATION_ARG_BYTES = 4096
+MAX_VALIDATION_SECONDS = 60
+MAX_SAFE_PATH_LENGTH = 4096
+MAX_TEXT_FIELD_LENGTH = 4096
+ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+WINDOWS_DEVICE_BASENAMES = ("CON", "PRN", "AUX", "NUL")
+
+
+def ascii_case_insensitive_pattern(value: str) -> str:
+    return "".join(f"[{character.lower()}{character.upper()}]" if character.isascii() and character.isalpha() else re.escape(character) for character in value)
+
+
+WINDOWS_DEVICE_BASENAME_PATTERN = "(?:" + "|".join(
+    [*(ascii_case_insensitive_pattern(name) for name in WINDOWS_DEVICE_BASENAMES), r"[Cc][Oo][Mm][0-9]+", r"[Ll][Pp][Tt][0-9]+"]
+) + ")"
+SAFE_PATH_PATTERN = (
+    r"^(?!/)(?!.*\\)(?!.*//)(?!.*(?:^|/)(?:\.{1,2})(?:/|$))(?!.*:)"
+    r"(?!.*[\u0000-\u001f])(?!.*[. ](?:/|$))"
+    rf"(?!.*(?:^|/){WINDOWS_DEVICE_BASENAME_PATTERN}(?:\.[^/]*)?(?:/|$))(?!.*\/$).+$"
+)
+ID_RE = re.compile(ID_PATTERN)
+SAFE_PATH_RE = re.compile(SAFE_PATH_PATTERN)
+SECRET_PATH_PARTS = frozenset({".env", ".apikey", "credential", "credentials", "secret", "secrets", "token", "tokens"})
+PRIVATE_KEY_BASENAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "privatekey", "private-key", "private_key"})
+PRIVATE_KEY_SUFFIXES = (".key", ".pem", ".p12", ".pfx")
 GOAL_STATUSES = {"draft", "active", "blocked", "completed", "cancelled", "archived"}
 STAGE_KINDS = {"review", "planning", "implementation", "validation", "completed"}
 STAGE_STATUSES = {"pending", "active", "awaiting_validation", "succeeded", "blocked", "failed", "cancelled"}
@@ -29,6 +63,14 @@ RUN_STATUSES = {"prepared", "running", "awaiting_validation", "succeeded", "part
 RESULT_STATUSES = {"succeeded", "needs_review", "partial", "blocked", "failed"}
 VERDICTS = {"accept", "revise", "reject", "blocked"}
 AGENT_PROFILES = {"Explorer", "Planner", "Executor", "Reviewer", "Validator"}
+ASSESSMENT_VERDICTS = {"accept", "revise", "reject", "blocked"}
+ASSESSMENT_KINDS = {"full", "targeted"}
+FINDING_SEVERITIES = {"blocker", "major", "minor", "info"}
+FINDING_STATUSES = {"open", "resolved", "accepted_risk"}
+IDENTITY_ASSERTIONS = {"self_attested_unverified"}
+VALIDATION_METHODS = {"tool_executed", "self_attested"}
+HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+FORBIDDEN_VALIDATION_EXECUTABLES = {"sh", "bash", "dash", "zsh", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
 
 MIGRATION_WRITE_CLASSES = (
     "checkpoint", "control_mutex", "repository_writer_lock", "routing",
@@ -68,16 +110,169 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def is_reparse_stat(value: os.stat_result) -> bool:
+    return bool(getattr(value, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def same_file_observation(before: os.stat_result, after: os.stat_result) -> bool:
+    return all(getattr(before, name, None) == getattr(after, name, None) for name in ("st_dev", "st_ino", "st_size", "st_mtime_ns"))
+
+
+def secure_path_components(root: Path, target: Path, *, allow_missing: bool = False, expect_directory: bool | None = None) -> Path:
+    """Reject links/reparse points in every existing component and enforce a lexical/resolved root boundary."""
+    root_real = root.resolve(strict=True)
+    try:
+        relative = target.relative_to(root)
+    except ValueError as exc:
+        raise GoalFlowError(f"runtime path is outside the project root: {target}") from exc
+    cursor = root
+    parts = relative.parts
+    for index, part in enumerate(parts):
+        cursor = cursor / part
+        try:
+            observed = os.lstat(cursor)
+        except FileNotFoundError:
+            if allow_missing:
+                return target
+            raise GoalFlowError(f"required runtime path is missing: {cursor}")
+        except OSError as exc:
+            raise GoalFlowError(f"unable to inspect runtime path {cursor}: {exc}") from exc
+        if stat.S_ISLNK(observed.st_mode) or is_reparse_stat(observed):
+            raise GoalFlowError(f"runtime symlink/junction/reparse path is forbidden: {cursor}")
+        try:
+            resolved = cursor.resolve(strict=True)
+        except OSError as exc:
+            raise GoalFlowError(f"unable to resolve runtime path {cursor}: {exc}") from exc
+        if not path_is_relative_to(resolved, root_real):
+            raise GoalFlowError(f"resolved runtime path escapes project root: {cursor}")
+    if expect_directory is True and not stat.S_ISDIR(os.lstat(target).st_mode):
+        raise GoalFlowError(f"runtime path must be a directory: {target}")
+    if expect_directory is False and not stat.S_ISREG(os.lstat(target).st_mode):
+        raise GoalFlowError(f"runtime path must be a regular file: {target}")
+    return target
+
+
+def secure_file_observation(root: Path, raw: str, *, max_bytes: int = MAX_SINGLE_SCOPED_FILE_BYTES) -> dict[str, Any]:
+    """Hash a contained regular file through one handle and fail closed on aliases/reparse/TOCTOU signals."""
+    relative = enforce_scoped_path_policy(raw)
+    root_observed = os.lstat(root)
+    if stat.S_ISLNK(root_observed.st_mode) or is_reparse_stat(root_observed) or not stat.S_ISDIR(root_observed.st_mode):
+        raise GoalFlowError(f"observation root must be a non-reparse directory: {root}")
+    root_real = root.resolve(strict=True)
+    cursor = root_real
+    for part in PurePosixPath(relative).parts:
+        cursor = cursor / part
+        try:
+            observed = os.lstat(cursor)
+        except OSError as exc:
+            raise GoalFlowError(f"required file is missing or unreadable: {relative}: {exc}") from exc
+        if stat.S_ISLNK(observed.st_mode) or is_reparse_stat(observed):
+            raise GoalFlowError(f"symlink/reparse paths are forbidden: {relative}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(cursor, flags)
+    except OSError as exc:
+        raise GoalFlowError(f"unable to securely open {relative}: {exc}") from exc
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or is_reparse_stat(before):
+            raise GoalFlowError(f"scoped path is not a regular non-reparse file: {relative}")
+        if before.st_size > max_bytes:
+            raise GoalFlowError(f"scoped file exceeds {max_bytes} bytes: {relative}")
+        while True:
+            chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise GoalFlowError(f"scoped file exceeds {max_bytes} bytes: {relative}")
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        if total != before.st_size or not same_file_observation(before, after):
+            raise GoalFlowError(f"file changed while being observed: {relative}")
+    finally:
+        os.close(descriptor)
+    return {"path": relative, "sha256": digest.hexdigest(), "bytes": total}
+
+
+def secure_read_json(root: Path, raw: str, *, max_bytes: int = MAX_JSON_BYTES) -> tuple[dict[str, Any], str]:
+    relative = safe_relative(raw)
+    root_observed = os.lstat(root)
+    if stat.S_ISLNK(root_observed.st_mode) or is_reparse_stat(root_observed) or not stat.S_ISDIR(root_observed.st_mode):
+        raise GoalFlowError(f"JSON root must be a non-reparse directory: {root}")
+    root_real = root.resolve(strict=True)
+    cursor = root_real
+    for part in PurePosixPath(relative).parts:
+        cursor = cursor / part
+        try:
+            observed = os.lstat(cursor)
+        except OSError as exc:
+            raise GoalFlowError(f"required JSON object is missing or unreadable: {relative}: {exc}") from exc
+        if stat.S_ISLNK(observed.st_mode) or is_reparse_stat(observed):
+            raise GoalFlowError(f"symlink/reparse JSON path is forbidden: {relative}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(cursor, flags)
+    except OSError as exc:
+        raise GoalFlowError(f"unable to securely open JSON object {relative}: {exc}") from exc
+    data = bytearray()
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > max_bytes:
+            raise GoalFlowError(f"JSON object is not regular or exceeds {max_bytes} bytes: {relative}")
+        while True:
+            chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > max_bytes:
+                raise GoalFlowError(f"JSON object exceeds {max_bytes} bytes: {relative}")
+        after = os.fstat(descriptor)
+        if len(data) != before.st_size or not same_file_observation(before, after):
+            raise GoalFlowError(f"JSON object changed while being read: {relative}")
+    finally:
+        os.close(descriptor)
+    try:
+        value = json.loads(bytes(data).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GoalFlowError(f"invalid JSON object {relative}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise GoalFlowError(f"JSON object must be a mapping: {relative}")
+    return value, sha256_bytes(bytes(data))
+
+
+WINDOWS_UNSUPPORTED_DIR_OPEN_ERRNOS = {errno.EACCES}
+WINDOWS_UNSUPPORTED_DIR_OPEN_WINERRORS = {5}
+WINDOWS_UNSUPPORTED_DIR_FSYNC_ERRNOS = {errno.EINVAL, errno.EBADF}
+WINDOWS_UNSUPPORTED_DIR_FSYNC_WINERRORS = {1, 6, 50, 87}
+
+
+def is_unsupported_windows_dir_fsync_error(exc: OSError, *, opening: bool = False) -> bool:
+    if os.name != "nt":
+        return False
+    errnos = WINDOWS_UNSUPPORTED_DIR_OPEN_ERRNOS if opening else WINDOWS_UNSUPPORTED_DIR_FSYNC_ERRNOS
+    winerrors = WINDOWS_UNSUPPORTED_DIR_OPEN_WINERRORS if opening else WINDOWS_UNSUPPORTED_DIR_FSYNC_WINERRORS
+    return exc.errno in errnos or getattr(exc, "winerror", None) in winerrors
+
+
 def fsync_dir(path: Path) -> None:
-    """Best-effort directory durability; Windows cannot open directories this way."""
+    """Sync a directory; only explicit Windows unsupported-operation errors are best-effort."""
     try:
         descriptor = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        if is_unsupported_windows_dir_fsync_error(exc, opening=True):
+            return
+        raise
+    try:
         try:
             os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    except OSError:
-        pass
+        except OSError as exc:
+            if not is_unsupported_windows_dir_fsync_error(exc):
+                raise
+    finally:
+        os.close(descriptor)
 
 
 def atomic_write(path: Path, data: bytes, *, refuse_existing: bool = False) -> None:
@@ -121,18 +316,54 @@ def read_json(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
 
 
 def require_id(value: str, label: str) -> str:
-    if not ID_RE.fullmatch(value):
+    if not isinstance(value, str) or not ID_RE.fullmatch(value):
         raise GoalFlowError(f"invalid {label}: {value!r}")
     return value
 
 
+def safe_path_schema() -> dict[str, Any]:
+    """Generate the shared structural schema for persisted project-relative paths."""
+    return {
+        "type": "string", "minLength": 1, "maxLength": MAX_SAFE_PATH_LENGTH,
+        "pattern": SAFE_PATH_PATTERN,
+        "$comment": "Persisted paths use POSIX '/' only. Secret/private-key refusal is a separate CLI scoped-path policy.",
+    }
+
+
 def safe_relative(raw: str) -> str:
-    candidate = PurePosixPath(raw.replace("\\", "/"))
-    if candidate.is_absolute() or not candidate.parts or any(part in {"", ".", ".."} for part in candidate.parts):
-        raise GoalFlowError(f"path must be normalized project-relative: {raw!r}")
-    if any(part.lower() in SECRET_PARTS for part in candidate.parts):
-        raise GoalFlowError(f"secret-like path is forbidden: {raw!r}")
-    return candidate.as_posix()
+    """Validate an already-normalized persisted POSIX project-relative path; never rewrite it."""
+    if not isinstance(raw, str) or len(raw) > MAX_SAFE_PATH_LENGTH or not SAFE_PATH_RE.fullmatch(raw):
+        raise GoalFlowError(f"path must be a safe normalized POSIX project-relative string of at most {MAX_SAFE_PATH_LENGTH} characters: {raw!r}")
+    return raw
+
+
+def enforce_scoped_path_policy(raw: str) -> str:
+    """Apply the security policy for paths whose file content may be scoped or published."""
+    relative = safe_relative(raw)
+    for part in PurePosixPath(relative).parts:
+        folded = part.casefold()
+        if folded in SECRET_PATH_PARTS or any(folded.startswith(name + ".") for name in SECRET_PATH_PARTS):
+            raise GoalFlowError(f"secret-like path is forbidden by scoped-path policy: {raw!r}")
+        compact = re.sub(r"[._ -]+", "", folded)
+        stem = folded.split(".", 1)[0]
+        if compact.startswith("privatekey") or stem in PRIVATE_KEY_BASENAMES or folded.endswith(PRIVATE_KEY_SUFFIXES):
+            raise GoalFlowError(f"private-key-like path is forbidden by scoped-path policy: {raw!r}")
+    return relative
+
+
+def normalize_cli_relative(raw: str) -> str:
+    """Normalize separator spelling only at a direct CLI-input boundary, then apply policy."""
+    if not isinstance(raw, str):
+        raise GoalFlowError(f"CLI path must be a string: {raw!r}")
+    return enforce_scoped_path_policy(raw.replace("\\", "/"))
+
+
+def require_unique_paths(paths: list[str], label: str) -> list[str]:
+    normalized = [enforce_scoped_path_policy(item) for item in paths]
+    folded = [item.casefold() for item in normalized]
+    if len(folded) != len(set(folded)):
+        raise GoalFlowError(f"{label} paths must be unique without case aliases")
+    return normalized
 
 
 def path_is_relative_to(path: Path, root: Path) -> bool:
@@ -144,7 +375,7 @@ def path_is_relative_to(path: Path, root: Path) -> bool:
 
 
 def contained_path(root: Path, raw: str, *, allow_missing: bool = True) -> Path:
-    relative = safe_relative(raw)
+    relative = enforce_scoped_path_policy(raw)
     root_real = root.resolve(strict=True)
     candidate = root / relative
     parent = candidate.parent.resolve(strict=True) if candidate.parent.exists() else candidate.parent.resolve()
@@ -162,10 +393,16 @@ def project_identity(root: Path) -> str:
 
 
 def normalize_targets(targets: list[str]) -> list[str]:
-    normalized = sorted({safe_relative(item) for item in targets})
-    if len(normalized) != len(targets):
-        raise GoalFlowError("target paths must be unique after normalization")
-    return normalized
+    """Validate persisted target paths without separator rewriting."""
+    return sorted(require_unique_paths(targets, "target"))
+
+
+def normalize_cli_targets(targets: list[str]) -> list[str]:
+    normalized = [normalize_cli_relative(item) for item in targets]
+    folded = [item.casefold() for item in normalized]
+    if len(folded) != len(set(folded)):
+        raise GoalFlowError("CLI target paths must be unique without case aliases")
+    return sorted(normalized)
 
 
 def targets_digest(targets: list[str]) -> str:
@@ -174,15 +411,17 @@ def targets_digest(targets: list[str]) -> str:
 
 def validate_manifest(value: dict[str, Any]) -> None:
     required = {"schema_version", "record_type", "goal_id", "stage_id", "run_id", "project_root_identity", "artifact_root", "limits", "inputs", "outputs", "forbidden", "context_exception"}
-    if required - value.keys():
-        raise GoalFlowError(f"manifest missing fields: {sorted(required - value.keys())}")
+    if set(value) != required:
+        raise GoalFlowError(f"manifest fields are incomplete or unknown: {sorted(set(value) ^ required)}")
     if value["schema_version"] != 1 or value["record_type"] != "goalflow_run_manifest":
         raise GoalFlowError("unsupported Run Manifest schema")
     for label in ("goal_id", "stage_id", "run_id"):
         require_id(value[label], label)
     limits = value.get("limits")
-    if not isinstance(limits, dict) or not isinstance(limits.get("max_files"), int) or not isinstance(limits.get("max_total_bytes"), int):
+    if not isinstance(limits, dict) or set(limits) != {"max_files", "max_total_bytes"}:
         raise GoalFlowError("invalid manifest limits")
+    if any(not isinstance(limits[key], int) or isinstance(limits[key], bool) for key in limits) or not 1 <= limits["max_files"] <= 100 or not 1 <= limits["max_total_bytes"] <= 10_485_760:
+        raise GoalFlowError("manifest limits are outside schema bounds")
     inputs = value.get("inputs")
     outputs = value.get("outputs")
     if not isinstance(inputs, list) or not isinstance(outputs, list):
@@ -192,40 +431,85 @@ def validate_manifest(value: dict[str, Any]) -> None:
     total = 0
     input_paths: list[str] = []
     for item in inputs:
-        if not isinstance(item, dict):
-            raise GoalFlowError("manifest input must be an object")
-        input_paths.append(safe_relative(item.get("path", "")))
-        if not isinstance(item.get("bytes"), int) or item["bytes"] < 0:
+        if not isinstance(item, dict) or not {"path", "sha256", "bytes", "reason"}.issubset(item) or set(item) - {"path", "sha256", "bytes", "reason", "locator"}:
+            raise GoalFlowError("manifest input fields are incomplete or unknown")
+        input_paths.append(enforce_scoped_path_policy(item.get("path", "")))
+        if not isinstance(item["reason"], str) or not item["reason"] or len(item["reason"]) > 2000:
+            raise GoalFlowError("manifest input reason is required and bounded")
+        if "locator" in item and not isinstance(item["locator"], dict):
+            raise GoalFlowError("manifest input locator must be an object")
+        if not isinstance(item.get("bytes"), int) or isinstance(item["bytes"], bool) or item["bytes"] < 0:
             raise GoalFlowError("manifest input bytes must be nonnegative")
         total += item["bytes"]
         if not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", ""))):
             raise GoalFlowError("manifest input sha256 is invalid")
     if total > limits["max_total_bytes"]:
         raise GoalFlowError("manifest byte limit exceeded")
-    output_paths = [safe_relative(item.get("path", "")) for item in outputs if isinstance(item, dict)]
+    output_paths = [enforce_scoped_path_policy(item.get("path", "")) for item in outputs if isinstance(item, dict) and set(item) == {"path", "kind"} and item.get("kind") in {"project_deliverable", "run_artifact"}]
     if len(output_paths) != len(outputs):
-        raise GoalFlowError("manifest output must be an object")
-    if input_paths != sorted(set(input_paths)) or output_paths != sorted(set(output_paths)):
-        raise GoalFlowError("manifest paths must be sorted and unique")
-    safe_relative(value["artifact_root"])
+        raise GoalFlowError("manifest output fields/kind are invalid")
+    if len(outputs) > limits["max_files"]:
+        raise GoalFlowError("manifest output file limit exceeded")
+    require_unique_paths(input_paths, "manifest input")
+    require_unique_paths(output_paths, "manifest output")
+    if input_paths != sorted(input_paths) or output_paths != sorted(output_paths):
+        raise GoalFlowError("manifest paths must be sorted and unique without case aliases")
+    artifact_root = safe_relative(value["artifact_root"])
+    expected_artifact_root = f".codex-runtime/artifacts/{value['goal_id']}/{value['stage_id']}/{value['run_id']}"
+    if artifact_root != expected_artifact_root:
+        raise GoalFlowError("manifest artifact_root must exactly match its Goal/Stage/Run identity")
+    if not isinstance(value["project_root_identity"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value["project_root_identity"]):
+        raise GoalFlowError("invalid manifest project root identity")
+    if not isinstance(value["forbidden"], list) or len(value["forbidden"]) > 20 or len(value["forbidden"]) != len(set(value["forbidden"])) or any(not isinstance(item, str) or not item or len(item) > 256 for item in value["forbidden"]):
+        raise GoalFlowError("manifest forbidden entries must be unique bounded non-empty strings")
+    if value["context_exception"] is not None and not isinstance(value["context_exception"], dict):
+        raise GoalFlowError("manifest context_exception must be an object or null")
 
 
 def validate_result(value: dict[str, Any], *, expected: tuple[str, str, str] | None = None) -> None:
     if len(canonical_bytes(value)) > MAX_RESULT_BYTES:
         raise GoalFlowError("Run Result exceeds 16 KiB")
+    required = {"schema_version", "record_type", "goal_id", "stage_id", "run_id", "status", "summary", "findings", "artifacts", "blockers", "checks", "next_step"}
+    allowed = required | {"verifies_run_id", "verdict", "actor_id", "changed_file_inventory"}
+    if not required.issubset(value) or set(value) - allowed:
+        raise GoalFlowError("Run Result fields are incomplete or unknown")
     if value.get("schema_version") != 1 or value.get("record_type") != "goalflow_run_result":
         raise GoalFlowError("unsupported Run Result schema")
     identity = tuple(value.get(key) for key in ("goal_id", "stage_id", "run_id"))
+    for label, item in zip(("goal_id", "stage_id", "run_id"), identity):
+        require_id(item, label)
     if expected is not None and identity != expected:
         raise GoalFlowError("Run Result identity mismatch")
     if value.get("status") not in RESULT_STATUSES:
         raise GoalFlowError("invalid Run Result status")
     summary = value.get("summary")
-    if not isinstance(summary, list) or len(summary) > 5 or sum(len(str(line)) for line in summary) > 1200:
+    if not isinstance(summary, list) or len(summary) > 5 or any(not isinstance(line, str) for line in summary) or sum(len(line) for line in summary) > 1200:
         raise GoalFlowError("Run Result summary is unbounded")
     for field, maximum in (("findings", 5), ("artifacts", 5), ("blockers", 3)):
-        if not isinstance(value.get(field), list) or len(value[field]) > maximum:
-            raise GoalFlowError(f"Run Result {field} is unbounded")
+        if not isinstance(value.get(field), list) or len(value[field]) > maximum or any(not isinstance(item, str) or len(item) > MAX_TEXT_FIELD_LENGTH for item in value[field]):
+            raise GoalFlowError(f"Run Result {field} is unbounded or malformed")
+    checks = value["checks"]
+    if not isinstance(checks, list) or len(checks) > 100:
+        raise GoalFlowError("Run Result checks must be a bounded array")
+    for check in checks:
+        if not isinstance(check, dict) or set(check) != {"id", "status", "exit_code", "evidence_ref"}:
+            raise GoalFlowError("Run Result check fields are invalid")
+        require_id(check["id"], "Run Result check id")
+        if check["status"] not in {"passed", "failed", "blocked"} or (check["exit_code"] is not None and (not isinstance(check["exit_code"], int) or isinstance(check["exit_code"], bool))) or not isinstance(check["evidence_ref"], str) or not check["evidence_ref"] or len(check["evidence_ref"]) > MAX_SAFE_PATH_LENGTH:
+            raise GoalFlowError("Run Result check values are invalid")
+    if not isinstance(value["next_step"], str) or len(value["next_step"]) > 2000:
+        raise GoalFlowError("Run Result next_step must be a bounded string")
+    if "verifies_run_id" in value:
+        require_id(value["verifies_run_id"], "verifies_run_id")
+    if ("verdict" in value) != ("verifies_run_id" in value):
+        raise GoalFlowError("Run Result verdict and verifies_run_id must appear together")
+    if "verdict" in value and value["verdict"] not in VERDICTS:
+        raise GoalFlowError("Run Result verdict is invalid")
+    if "actor_id" in value:
+        require_id(value["actor_id"], "actor_id")
+    require_unique_paths(value["artifacts"], "Run Result artifact")
+    if "changed_file_inventory" in value:
+        enforce_scoped_path_policy(value["changed_file_inventory"])
 
 
 def empty_runtime(root: Path, runtime_id: str) -> dict[str, Any]:
@@ -245,6 +529,7 @@ def empty_runtime(root: Path, runtime_id: str) -> dict[str, Any]:
 def validate_index(value: dict[str, Any], root: Path) -> None:
     if value.get("schema_version") != 1 or value.get("record_type") != "goalflow_runtime_index":
         raise GoalFlowError("unsupported runtime schema")
+    require_id(value.get("runtime_id"), "runtime_id")
     if value.get("project_root", {}).get("identity_hash") != project_identity(root):
         raise GoalFlowError("project-root identity mismatch")
     if not isinstance(value.get("revision"), int) or value["revision"] < 0:
@@ -252,25 +537,56 @@ def validate_index(value: dict[str, Any], root: Path) -> None:
     if not isinstance(value.get("goals"), dict):
         raise GoalFlowError("runtime goals must be an object")
     selected = value.get("selected_goal_id")
-    if selected is not None and selected not in value["goals"]:
-        raise GoalFlowError("selected Goal is missing")
+    if selected is not None:
+        require_id(selected, "selected_goal_id")
+        if selected not in value["goals"]:
+            raise GoalFlowError("selected Goal is missing")
+    for goal_id, entry in value["goals"].items():
+        require_id(goal_id, "indexed goal_id")
+        if not isinstance(entry, dict) or set(entry) != {"state_ref", "sha256", "status", "revision"} or not HASH_RE.fullmatch(str(entry["sha256"])) or entry["state_ref"] != f"objects/sha256/{entry['sha256']}.json" or entry["status"] not in GOAL_STATUSES or not isinstance(entry["revision"], int) or isinstance(entry["revision"], bool) or entry["revision"] < 0:
+            raise GoalFlowError("invalid indexed Goal binding")
     slot = value.get("writer_slot")
     if slot is not None:
         required = {"goal_id", "stage_id", "run_id", "targets", "targets_sha256"}
-        if not isinstance(slot, dict) or required - slot.keys():
+        if not isinstance(slot, dict) or set(slot) != required:
             raise GoalFlowError("invalid writer slot")
+        for label in ("goal_id", "stage_id", "run_id"):
+            require_id(slot[label], f"writer-slot {label}")
         if slot["targets_sha256"] != targets_digest(slot["targets"]):
             raise GoalFlowError("writer-slot target digest mismatch")
 
 
 class Runtime:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, allow_legacy_v1: bool = False):
         self.root = root.resolve(strict=True)
+        self.allow_legacy_v1 = allow_legacy_v1
         self.runtime = self.root / ".codex-runtime"
         self.state_path = self.runtime / "state.json"
+        self.validate_layout()
+
+    def validate_layout(self) -> None:
+        """Validate every authority-bearing runtime ancestor before reads and writes."""
+        secure_path_components(self.root, self.runtime, expect_directory=True)
+        secure_path_components(self.root, self.state_path, expect_directory=False)
+        secure_path_components(self.root, self.runtime / "objects", expect_directory=True)
+        secure_path_components(self.root, self.runtime / "objects" / "sha256", expect_directory=True)
+        for optional, directory in ((self.runtime / "mutation.lock", True), (self.runtime / "migration", True), (self.runtime / "artifacts", True)):
+            try:
+                os.lstat(optional)
+            except FileNotFoundError:
+                continue
+            secure_path_components(self.root, optional, expect_directory=directory)
+        owner = self.runtime / "mutation.lock" / "owner.json"
+        try:
+            os.lstat(owner)
+        except FileNotFoundError:
+            pass
+        else:
+            secure_path_components(self.root, owner, expect_directory=False)
 
     def load(self) -> dict[str, Any]:
-        value = read_json(self.state_path)
+        self.validate_layout()
+        value, _ = secure_read_json(self.root, ".codex-runtime/state.json")
         validate_index(value, self.root)
         self.check_authority_binding(value)
         return value
@@ -286,6 +602,7 @@ class Runtime:
                 raise GoalFlowError("legacy authority binding drift; reconciliation required")
 
     def goal(self, state: dict[str, Any], goal_id: str) -> dict[str, Any]:
+        self.validate_layout()
         require_id(goal_id, "goal_id")
         entry = state["goals"].get(goal_id)
         if not isinstance(entry, dict):
@@ -293,25 +610,72 @@ class Runtime:
         ref = safe_relative(entry["state_ref"])
         if ref != f"objects/sha256/{entry['sha256']}.json":
             raise GoalFlowError("Goal object reference mismatch")
-        path = contained_path(self.runtime, ref, allow_missing=False)
-        if sha256_file(path) != entry["sha256"]:
+        goal, observed_digest = secure_read_json(self.runtime, ref)
+        if observed_digest != entry["sha256"]:
             raise GoalFlowError("Goal object hash mismatch")
-        goal = read_json(path)
         validate_goal(goal, goal_id)
+        if goal.get("assurance") is None and not self.allow_legacy_v1:
+            raise GoalFlowError("legacy-v1 Goal read requires an explicit compatibility entry point or --compatibility-mode legacy-v1")
         if goal["revision"] != entry["revision"] or goal["status"] != entry["status"]:
             raise GoalFlowError("Goal index revision/status mismatch")
+        self.validate_goal_objects(goal)
         return goal
 
+    def bound_object(self, ref: str, digest: str, *, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+        self.validate_layout()
+        if not isinstance(digest, str) or not HASH_RE.fullmatch(digest):
+            raise GoalFlowError("invalid bound object digest")
+        expected_ref = f"objects/sha256/{digest}.json"
+        if ref != expected_ref:
+            raise GoalFlowError("bound object reference/digest mismatch")
+        value, observed_digest = secure_read_json(self.runtime, ref, max_bytes=max_bytes)
+        if observed_digest != digest:
+            raise GoalFlowError("bound object hash mismatch")
+        if sha256_bytes(canonical_bytes(value)) != digest:
+            raise GoalFlowError("bound object is not canonical or digest mismatches content")
+        return value
+
+    def validate_goal_objects(self, goal: dict[str, Any]) -> None:
+        identity = goal["goal_id"]
+        for run_id, run in goal["runs"].items():
+            manifest = self.bound_object(run["manifest_ref"], run["manifest_sha256"])
+            validate_manifest(manifest)
+            if (manifest["goal_id"], manifest["stage_id"], manifest["run_id"]) != (identity, run["stage_id"], run_id):
+                raise GoalFlowError("nested Run Manifest identity mismatch")
+            if run.get("result_ref") is None:
+                if run.get("result_sha256") is not None:
+                    raise GoalFlowError("Run Result digest exists without reference")
+            else:
+                result = self.bound_object(run["result_ref"], run.get("result_sha256"), max_bytes=MAX_RESULT_BYTES)
+                validate_result(result, expected=(identity, run["stage_id"], run_id))
+        assurance = goal.get("assurance")
+        if assurance is not None:
+            loaded: dict[str, list[dict[str, Any]]] = {}
+            for collection, validator in (("snapshots", validate_goal_snapshot), ("validations", validate_validation_record), ("assessments", validate_assessment_record), ("approvals", validate_approval_record)):
+                loaded[collection] = []
+                for binding in assurance[collection]:
+                    value = self.bound_object(binding["ref"], binding["sha256"])
+                    validator(value, identity)
+                    loaded[collection].append(value)
+            validate_assurance_relations(goal, loaded)
+
     def object_write(self, value: dict[str, Any]) -> tuple[str, str]:
+        self.validate_layout()
         data = canonical_bytes(value)
         digest = sha256_bytes(data)
         relative = f"objects/sha256/{digest}.json"
         path = self.runtime / relative
-        if path.exists():
-            if path.read_bytes() != data:
-                raise GoalFlowError("content-addressed object collision")
-        else:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            secure_path_components(self.root, path, allow_missing=True)
+            self.validate_layout()
             atomic_write(path, data, refuse_existing=True)
+        else:
+            secure_path_components(self.root, path, expect_directory=False)
+            existing, observed_digest = secure_read_json(self.runtime, relative)
+            if observed_digest != digest or canonical_bytes(existing) != data:
+                raise GoalFlowError("content-addressed object collision")
         return relative, digest
 
     @contextlib.contextmanager
@@ -325,30 +689,48 @@ class Runtime:
             "record_type": "goalflow_mutation_owner",
             "txn_id": str(uuid.uuid4()),
             "command": command,
-            "base_state_sha256": sha256_file(self.state_path),
+            "base_state_sha256": sha256_bytes(canonical_bytes(state)),
             "expected_revision": expected_revision,
         }
+        self.validate_layout()
+        secure_path_components(self.root, lock, allow_missing=True)
         try:
             lock.mkdir()
         except FileExistsError as exc:
             raise GoalFlowError("mutation mutex is already held; reconcile explicitly") from exc
         try:
+            secure_path_components(self.root, lock, expect_directory=True)
+            secure_path_components(self.root, lock / "owner.json", allow_missing=True)
             atomic_json(lock / "owner.json", owner, refuse_existing=True)
+            self.validate_layout()
             fsync_dir(self.runtime)
-            if read_json(lock / "owner.json") != owner:
+            observed_owner, _ = secure_read_json(self.root, ".codex-runtime/mutation.lock/owner.json")
+            if observed_owner != owner:
                 raise GoalFlowError("mutation mutex owner mismatch")
             yield state
         finally:
+            self.validate_layout()
             owner_path = lock / "owner.json"
-            if owner_path.exists():
+            try:
+                os.lstat(owner_path)
+            except FileNotFoundError:
+                pass
+            else:
+                secure_path_components(self.root, owner_path, expect_directory=False)
                 owner_path.unlink()
-            if lock.exists():
+            try:
+                os.lstat(lock)
+            except FileNotFoundError:
+                pass
+            else:
+                secure_path_components(self.root, lock, expect_directory=True)
                 lock.rmdir()
+            self.validate_layout()
             fsync_dir(self.runtime)
 
     def commit(self, state: dict[str, Any], *, base_revision: int) -> None:
-        current_hash = sha256_file(self.state_path)
-        current = read_json(self.state_path)
+        self.validate_layout()
+        current, current_hash = secure_read_json(self.root, ".codex-runtime/state.json")
         if current["revision"] != base_revision or current_hash != sha256_bytes(canonical_bytes(current)):
             raise GoalFlowError("runtime checkpoint drift before commit")
         state["revision"] = base_revision + 1
@@ -356,6 +738,7 @@ class Runtime:
         if migration.get("status") == "active":
             migration["mutation_count_since_cutover"] += 1
         validate_index(state, self.root)
+        self.validate_layout()
         atomic_json(self.state_path, state)
 
     def commit_goal(self, state: dict[str, Any], goal: dict[str, Any], *, base_revision: int) -> None:
@@ -368,10 +751,24 @@ class Runtime:
 
 
 def validate_goal(goal: dict[str, Any], goal_id: str) -> None:
+    require_id(goal_id, "goal_id")
     if goal.get("schema_version") != 1 or goal.get("record_type") != "goalflow_goal" or goal.get("goal_id") != goal_id:
         raise GoalFlowError("Goal identity/schema mismatch")
-    if goal.get("status") not in GOAL_STATUSES or not isinstance(goal.get("revision"), int):
+    goal_required = {"schema_version", "record_type", "goal_id", "objective", "status", "revision", "stage_order", "stages", "runs", "current_stage_id", "issues"}
+    if not goal_required.issubset(goal) or set(goal) - (goal_required | {"format_version", "assurance"}):
+        raise GoalFlowError("Goal fields are incomplete or unknown")
+    assurance = goal.get("assurance")
+    if assurance is None:
+        if "format_version" in goal:
+            raise GoalFlowError("legacy-v1 Goal must not masquerade as an assurance format")
+    elif goal.get("format_version") != ASSURANCE_GOAL_FORMAT_VERSION:
+        raise GoalFlowError("assurance Goal requires explicit format_version 2")
+    if not isinstance(goal.get("objective"), str) or not goal["objective"] or len(goal["objective"]) > 4096:
+        raise GoalFlowError("invalid Goal objective")
+    if goal.get("status") not in GOAL_STATUSES or not isinstance(goal.get("revision"), int) or isinstance(goal["revision"], bool) or goal["revision"] < 0:
         raise GoalFlowError("invalid Goal lifecycle")
+    if not isinstance(goal.get("issues"), list) or len(goal["issues"]) > 100 or any(not isinstance(item, str) for item in goal["issues"]):
+        raise GoalFlowError("invalid Goal issues")
     order = goal.get("stage_order")
     stages = goal.get("stages")
     runs = goal.get("runs")
@@ -381,9 +778,20 @@ def validate_goal(goal: dict[str, Any], goal_id: str) -> None:
         raise GoalFlowError("Goal stage order mismatch")
     active = 0
     for stage_id in order:
+        require_id(stage_id, "stage_id")
         stage = stages[stage_id]
+        stage_fields = {"schema_version", "record_type", "goal_id", "stage_id", "kind", "status", "revision", "supersedes_stage_id", "run_ids"}
+        if not isinstance(stage, dict) or set(stage) != stage_fields or stage.get("schema_version") != 1 or stage.get("record_type") != "goalflow_stage":
+            raise GoalFlowError("invalid Stage schema/fields")
         if stage.get("goal_id") != goal_id or stage.get("stage_id") != stage_id or stage.get("kind") not in STAGE_KINDS or stage.get("status") not in STAGE_STATUSES:
             raise GoalFlowError("invalid Stage record")
+        if not isinstance(stage["revision"], int) or isinstance(stage["revision"], bool) or stage["revision"] < 0 or not isinstance(stage["run_ids"], list) or len(stage["run_ids"]) != len(set(stage["run_ids"])):
+            raise GoalFlowError("invalid Stage revision/Run order")
+        for run_id in stage["run_ids"]:
+            require_id(run_id, "Stage run_id")
+        supersedes = stage["supersedes_stage_id"]
+        if supersedes is not None:
+            require_id(supersedes, "supersedes_stage_id")
         if stage["status"] in {"active", "awaiting_validation", "blocked"}:
             active += 1
         for run_id in stage.get("run_ids", []):
@@ -395,10 +803,426 @@ def validate_goal(goal: dict[str, Any], goal_id: str) -> None:
     current = goal.get("current_stage_id")
     if current is not None and current not in stages:
         raise GoalFlowError("current Stage is missing")
+    for run_id, run in runs.items():
+        require_id(run_id, "run_id")
+        run_required = {"schema_version", "record_type", "goal_id", "stage_id", "run_id", "objective", "profile", "actor_id", "leaf_only", "writer", "status", "revision", "manifest_ref", "manifest_sha256", "result_ref", "result_sha256", "retry_of", "verifies_run_id"}
+        if not isinstance(run, dict) or not run_required.issubset(run) or set(run) - (run_required | {"accepted_by_validator_run_id", "accepted_verdict"}):
+            raise GoalFlowError("Run fields are incomplete or unknown")
+        if run.get("schema_version") != 1 or run.get("record_type") != "goalflow_run" or run.get("run_id") != run_id or run.get("goal_id") != goal_id:
+            raise GoalFlowError("invalid Run record")
+        if run.get("stage_id") not in stages or run_id not in stages[run["stage_id"]].get("run_ids", []):
+            raise GoalFlowError("Run is not owned by its Stage")
+        if run.get("status") not in RUN_STATUSES or run.get("profile") not in AGENT_PROFILES:
+            raise GoalFlowError("invalid Run lifecycle/profile")
+        if not isinstance(run["objective"], str) or not run["objective"] or len(run["objective"]) > MAX_TEXT_FIELD_LENGTH or run["leaf_only"] is not True or not isinstance(run["writer"], bool) or not isinstance(run["revision"], int) or isinstance(run["revision"], bool) or run["revision"] < 0:
+            raise GoalFlowError("invalid Run objective/actor/authority/revision")
+        require_id(run["actor_id"], "Run actor_id")
+        manifest_digest = run.get("manifest_sha256")
+        if not isinstance(manifest_digest, str) or not HASH_RE.fullmatch(manifest_digest) or run.get("manifest_ref") != f"objects/sha256/{manifest_digest}.json":
+            raise GoalFlowError("Run Manifest reference/digest mismatch")
+        result_ref, result_digest = run.get("result_ref"), run.get("result_sha256")
+        if (result_ref is None) != (result_digest is None) or (result_digest is not None and (not isinstance(result_digest, str) or not HASH_RE.fullmatch(result_digest) or result_ref != f"objects/sha256/{result_digest}.json")):
+            raise GoalFlowError("Run Result reference/digest mismatch")
+        for relation in ("retry_of", "verifies_run_id"):
+            related = run.get(relation)
+            if related is not None:
+                require_id(related, relation)
+                if related == run_id or related not in runs:
+                    raise GoalFlowError(f"Run {relation} must reference a distinct existing Run")
+        accepted_by = run.get("accepted_by_validator_run_id")
+        accepted_verdict = run.get("accepted_verdict")
+        if (accepted_by is None) != (accepted_verdict is None) or (accepted_by is not None and (require_id(accepted_by, "accepted_by_validator_run_id") not in runs or accepted_verdict != "accept")):
+            raise GoalFlowError("Run accepted validator/verdict relation is invalid")
+    if assurance is not None:
+        validate_assurance_state(assurance)
+
+
+def trusted_identity_provider_available() -> bool:
+    """Reserved host integration point; this standalone CLI intentionally has no trusted provider."""
+    return False
+
+
+def paper_assurance_policy() -> dict[str, Any]:
+    """Safe built-in policy; this profile name is accepted only for this exact definition."""
+    return {
+        "schema_version": 1,
+        "record_type": "goalflow_assurance_policy",
+        "profile": "paper-review-v1",
+        "validation": {"required": True, "allow_self_attested": False},
+        "assessment": {
+            "required": True,
+            "assessor_types": ["model", "expert"],
+            "limitations_required": True,
+        },
+        "approval": {
+            "required": True,
+            "approver_types": ["human"],
+            "required_role": "author",
+            "require_separation_claim": True,
+            "identity_requirement": "self_attested",
+        },
+        "coverage": {"include_declared_run_artifacts": True, "include_claimed_artifacts": True},
+        "budget": {"max_full_assessments": 2, "max_targeted_reassessments": 4},
+    }
+
+
+def custom_policy_profile(policy: dict[str, Any]) -> str:
+    body = dict(policy)
+    body["profile"] = "custom"
+    return "custom-sha256-" + sha256_bytes(canonical_bytes(body))
+
+
+def normalize_policy_profile(policy: dict[str, Any]) -> dict[str, Any]:
+    normalized = json.loads(json.dumps(policy))
+    if normalized.get("profile") == "custom":
+        normalized["profile"] = custom_policy_profile(normalized)
+    return normalized
+
+
+def validate_assurance_policy(policy: dict[str, Any]) -> None:
+    required = {"schema_version", "record_type", "profile", "validation", "assessment", "approval", "coverage", "budget"}
+    if not isinstance(policy, dict) or set(policy) != required:
+        raise GoalFlowError("assurance policy fields are incomplete or unknown")
+    if policy["schema_version"] != 1 or policy["record_type"] != "goalflow_assurance_policy":
+        raise GoalFlowError("unsupported assurance policy")
+    profile = policy.get("profile")
+    if profile == "paper-review-v1":
+        if policy != paper_assurance_policy():
+            raise GoalFlowError("paper-review-v1 is bound to its built-in policy and cannot be overridden")
+    elif not isinstance(profile, str) or not re.fullmatch(r"custom-sha256-[0-9a-f]{64}", profile) or profile != custom_policy_profile(policy):
+        raise GoalFlowError("custom policy profile must be content-addressed")
+    validation = policy["validation"]
+    if not isinstance(validation, dict) or set(validation) != {"required", "allow_self_attested"} or any(not isinstance(validation[key], bool) for key in validation):
+        raise GoalFlowError("invalid validation policy")
+    assessment = policy["assessment"]
+    if not isinstance(assessment, dict) or set(assessment) != {"required", "assessor_types", "limitations_required"}:
+        raise GoalFlowError("invalid assessment policy")
+    if not isinstance(assessment["required"], bool) or not isinstance(assessment["limitations_required"], bool):
+        raise GoalFlowError("invalid assessment requirement flags")
+    types = assessment["assessor_types"]
+    if not isinstance(types, list) or not types or len(types) != len(set(types)) or any(item not in {"model", "expert"} for item in types):
+        raise GoalFlowError("invalid or duplicate assessment assessor types")
+    approval = policy["approval"]
+    approval_keys = {"required", "approver_types", "required_role", "require_separation_claim", "identity_requirement"}
+    if not isinstance(approval, dict) or set(approval) != approval_keys:
+        raise GoalFlowError("invalid approval policy")
+    if not isinstance(approval["required"], bool) or not isinstance(approval["require_separation_claim"], bool):
+        raise GoalFlowError("invalid approval requirement flags")
+    approvers = approval["approver_types"]
+    if not isinstance(approvers, list) or not approvers or len(approvers) != len(set(approvers)) or any(item != "human" for item in approvers):
+        raise GoalFlowError("local final approval supports only self-attesting human records")
+    if not isinstance(approval["required_role"], str) or not approval["required_role"]:
+        raise GoalFlowError("approval required_role is invalid")
+    if approval["identity_requirement"] not in {"self_attested", "verified"}:
+        raise GoalFlowError("invalid approval identity requirement")
+    if approval["identity_requirement"] == "verified" and not trusted_identity_provider_available():
+        raise GoalFlowError("verified identity policy requires a trusted host identity provider; none is configured")
+    coverage = policy["coverage"]
+    if not isinstance(coverage, dict) or set(coverage) != {"include_declared_run_artifacts", "include_claimed_artifacts"} or any(not isinstance(coverage[key], bool) for key in coverage):
+        raise GoalFlowError("invalid coverage policy")
+    budget = policy["budget"]
+    if not isinstance(budget, dict) or set(budget) != {"max_full_assessments", "max_targeted_reassessments"}:
+        raise GoalFlowError("invalid assessment budget")
+    for key in budget:
+        if not isinstance(budget[key], int) or isinstance(budget[key], bool) or not 0 <= budget[key] <= 100:
+            raise GoalFlowError("assessment budget must be an integer from 0 to 100")
+    if assessment["required"] and budget["max_full_assessments"] == 0:
+        raise GoalFlowError("required assessment is unsatisfiable with zero full-assessment budget")
+    if budget["max_targeted_reassessments"] and budget["max_full_assessments"] == 0:
+        raise GoalFlowError("targeted reassessment budget requires a full-assessment budget")
+
+
+def validate_binding(binding: Any) -> None:
+    if not isinstance(binding, dict) or set(binding) != {"ref", "sha256"}:
+        raise GoalFlowError("invalid assurance object binding")
+    if not HASH_RE.fullmatch(str(binding["sha256"])) or binding["ref"] != f"objects/sha256/{binding['sha256']}.json":
+        raise GoalFlowError("assurance binding digest mismatch")
+
+
+def validate_assurance_state(assurance: dict[str, Any]) -> None:
+    keys = {"policy", "policy_sha256", "snapshots", "validations", "assessments", "approvals", "counters"}
+    if not isinstance(assurance, dict) or set(assurance) != keys:
+        raise GoalFlowError("invalid assurance state")
+    validate_assurance_policy(assurance["policy"])
+    if assurance["policy_sha256"] != sha256_bytes(canonical_bytes(assurance["policy"])):
+        raise GoalFlowError("assurance policy digest mismatch")
+    for key in ("snapshots", "validations", "assessments", "approvals"):
+        if not isinstance(assurance[key], list):
+            raise GoalFlowError(f"assurance {key} must be an array")
+        for binding in assurance[key]:
+            validate_binding(binding)
+    counters = assurance["counters"]
+    if not isinstance(counters, dict) or set(counters) != {"full_assessments", "targeted_reassessments"} or any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in counters.values()):
+        raise GoalFlowError("invalid assurance counters")
+    budget = assurance["policy"]["budget"]
+    if counters["full_assessments"] > budget["max_full_assessments"] or counters["targeted_reassessments"] > budget["max_targeted_reassessments"]:
+        raise GoalFlowError("assessment budget exceeded")
+
+
+def validate_file_evidence(item: Any) -> None:
+    if not isinstance(item, dict) or set(item) != {"path", "sha256", "bytes"}:
+        raise GoalFlowError("evidence must bind path, sha256, and bytes")
+    enforce_scoped_path_policy(item["path"])
+    if not HASH_RE.fullmatch(str(item["sha256"])) or not isinstance(item["bytes"], int) or isinstance(item["bytes"], bool) or not 0 <= item["bytes"] <= MAX_SINGLE_SCOPED_FILE_BYTES:
+        raise GoalFlowError("invalid evidence digest/size")
+
+
+def validate_output_digest(item: Any) -> None:
+    keys = {"sha256", "bytes", "captured_sha256", "captured_bytes", "truncated"}
+    if not isinstance(item, dict) or set(item) != keys or not HASH_RE.fullmatch(str(item["sha256"])) or not HASH_RE.fullmatch(str(item["captured_sha256"])):
+        raise GoalFlowError("invalid validation output digest")
+    if any(not isinstance(item[key], int) or isinstance(item[key], bool) or item[key] < 0 for key in ("bytes", "captured_bytes")) or not isinstance(item["truncated"], bool):
+        raise GoalFlowError("invalid validation output size")
+    if item["captured_bytes"] > MAX_VALIDATION_OUTPUT_BYTES or item["captured_bytes"] > item["bytes"] or item["truncated"] != (item["captured_bytes"] < item["bytes"]):
+        raise GoalFlowError("validation output bound is inconsistent")
+
+
+def validate_validation_record(record: dict[str, Any], goal_id: str | None = None) -> None:
+    keys = {"schema_version", "record_type", "goal_id", "stage_id", "run_id", "manifest_sha256", "result_sha256", "sequence", "supersedes_sha256", "execution_method", "assurance_level", "checks"}
+    if not isinstance(record, dict) or set(record) != keys or record.get("schema_version") != 1 or record.get("record_type") != "goalflow_validation":
+        raise GoalFlowError("invalid validation record")
+    if goal_id is not None and record["goal_id"] != goal_id:
+        raise GoalFlowError("validation Goal identity mismatch")
+    for field in ("goal_id", "stage_id", "run_id"):
+        require_id(record[field], field)
+    if not HASH_RE.fullmatch(str(record["manifest_sha256"])) or not HASH_RE.fullmatch(str(record["result_sha256"])):
+        raise GoalFlowError("validation subject digest is invalid")
+    if not isinstance(record["sequence"], int) or isinstance(record["sequence"], bool) or record["sequence"] < 1:
+        raise GoalFlowError("validation sequence is invalid")
+    if record["supersedes_sha256"] is not None and not HASH_RE.fullmatch(str(record["supersedes_sha256"])):
+        raise GoalFlowError("validation supersedes digest is invalid")
+    method = record["execution_method"]
+    expected_level = "tool_executed_local" if method == "tool_executed" else "self_attested_unverified"
+    if method not in VALIDATION_METHODS or record["assurance_level"] != expected_level:
+        raise GoalFlowError("validation execution method/assurance level is invalid")
+    checks = record["checks"]
+    if not isinstance(checks, list) or not checks:
+        raise GoalFlowError("validation requires at least one check")
+    ids: list[str] = []
+    evidence_paths: list[str] = []
+    for check in checks:
+        expected = {"id", "status", "exit_code", "failure_reason", "argv", "executable", "executable_sha256", "stdout", "stderr", "evidence"}
+        if not isinstance(check, dict) or set(check) != expected:
+            raise GoalFlowError("invalid validation check structure")
+        ids.append(require_id(check["id"], "check id"))
+        if check["status"] not in {"passed", "failed"} or not isinstance(check["exit_code"], int) or isinstance(check["exit_code"], bool):
+            raise GoalFlowError("invalid validation check status/exit code")
+        if check["failure_reason"] not in {None, "nonzero_exit", "timeout", "output_limit"}:
+            raise GoalFlowError("invalid validation failure reason")
+        evidence = check["evidence"]
+        if not isinstance(evidence, list) or not evidence:
+            raise GoalFlowError("validation check requires evidence")
+        for item in evidence:
+            validate_file_evidence(item)
+            evidence_paths.append(item["path"])
+        if method == "tool_executed":
+            argv = check["argv"]
+            if not isinstance(argv, list) or not argv or len(argv) > MAX_VALIDATION_ARGS or any(not isinstance(arg, str) or not arg or len(arg.encode("utf-8")) > MAX_VALIDATION_ARG_BYTES for arg in argv):
+                raise GoalFlowError("tool validation argv is invalid or unbounded")
+            if not isinstance(check["executable"], str) or not check["executable"] or not HASH_RE.fullmatch(str(check["executable_sha256"])):
+                raise GoalFlowError("tool validation executable binding is invalid")
+            validate_output_digest(check["stdout"])
+            validate_output_digest(check["stderr"])
+            passed = check["exit_code"] == 0 and check["failure_reason"] is None
+            if (check["status"] == "passed") != passed:
+                raise GoalFlowError("tool validation status contradicts observed execution")
+        elif any(check[key] is not None for key in ("argv", "executable", "executable_sha256", "stdout", "stderr", "failure_reason")) or check["status"] != "passed" or check["exit_code"] != 0:
+            raise GoalFlowError("self-attested validation has invalid execution fields")
+    if ids != sorted(set(ids)):
+        raise GoalFlowError("validation check ids must be sorted and unique")
+    require_unique_paths(evidence_paths, "validation evidence")
+    if sum(item["bytes"] for check in checks for item in check["evidence"]) > MAX_VALIDATION_EVIDENCE_BYTES:
+        raise GoalFlowError("validation evidence total byte limit exceeded")
+
+
+def validate_goal_snapshot(snapshot: dict[str, Any], goal_id: str | None = None) -> None:
+    keys = {"schema_version", "record_type", "goal_id", "policy_sha256", "supersedes_snapshot_sha256", "runs", "files", "limits"}
+    if not isinstance(snapshot, dict) or set(snapshot) != keys or snapshot.get("schema_version") != 1 or snapshot.get("record_type") != "goalflow_goal_snapshot":
+        raise GoalFlowError("invalid Goal snapshot")
+    if goal_id is not None and snapshot["goal_id"] != goal_id:
+        raise GoalFlowError("snapshot Goal identity mismatch")
+    require_id(snapshot["goal_id"], "goal_id")
+    if not HASH_RE.fullmatch(str(snapshot["policy_sha256"])):
+        raise GoalFlowError("invalid snapshot policy digest")
+    parent = snapshot["supersedes_snapshot_sha256"]
+    if parent is not None and not HASH_RE.fullmatch(str(parent)):
+        raise GoalFlowError("invalid superseded snapshot digest")
+    if snapshot["limits"] != {"max_files": 100, "max_single_file_bytes": MAX_SINGLE_SCOPED_FILE_BYTES, "max_total_bytes": MAX_TOTAL_SNAPSHOT_BYTES}:
+        raise GoalFlowError("snapshot safety limits mismatch")
+    runs = snapshot["runs"]
+    if not isinstance(runs, list) or not runs:
+        raise GoalFlowError("Goal snapshot must cover delivery Runs")
+    run_ids: list[str] = []
+    for run in runs:
+        expected = {"run_id", "stage_id", "manifest_ref", "manifest_sha256", "result_ref", "result_sha256"}
+        if not isinstance(run, dict) or set(run) != expected:
+            raise GoalFlowError("invalid snapshot Run binding")
+        run_ids.append(require_id(run["run_id"], "snapshot run_id"))
+        require_id(run["stage_id"], "snapshot stage_id")
+        if not HASH_RE.fullmatch(str(run["manifest_sha256"])) or not HASH_RE.fullmatch(str(run["result_sha256"])) or run["manifest_ref"] != f"objects/sha256/{run['manifest_sha256']}.json" or run["result_ref"] != f"objects/sha256/{run['result_sha256']}.json":
+            raise GoalFlowError("snapshot nested object binding mismatch")
+    if run_ids != sorted(set(run_ids)):
+        raise GoalFlowError("snapshot Run IDs must be sorted and unique")
+    files = snapshot["files"]
+    if not isinstance(files, list) or not files or len(files) > 100:
+        raise GoalFlowError("Goal snapshot file coverage is empty or unbounded")
+    paths: list[str] = []
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {"path", "sha256", "bytes", "sources", "roles"}:
+            raise GoalFlowError("invalid snapshot file binding")
+        validate_file_evidence({key: item[key] for key in ("path", "sha256", "bytes")})
+        if not isinstance(item["sources"], list) or not item["sources"] or item["sources"] != sorted(set(item["sources"])) or any(source not in run_ids for source in item["sources"]):
+            raise GoalFlowError("snapshot file sources are invalid")
+        if not isinstance(item["roles"], list) or not item["roles"] or item["roles"] != sorted(set(item["roles"])) or any(role not in {"manifest_input", "project_deliverable", "run_artifact", "claimed_artifact"} for role in item["roles"]):
+            raise GoalFlowError("snapshot file roles are invalid")
+        paths.append(item["path"])
+    if paths != sorted(paths) or len(paths) != len(set(path.casefold() for path in paths)):
+        raise GoalFlowError("snapshot files must be sorted and unique without case aliases")
+    if sum(item["bytes"] for item in files) > MAX_TOTAL_SNAPSHOT_BYTES:
+        raise GoalFlowError("snapshot total byte limit exceeded")
+
+
+def validate_assessment_record(record: dict[str, Any], goal_id: str | None = None) -> None:
+    keys = {"schema_version", "record_type", "goal_id", "snapshot_sha256", "sequence", "supersedes_sha256", "assessment_kind", "assessor", "authority", "assurance_level", "findings", "coverage", "limitations", "verdict"}
+    if not isinstance(record, dict) or set(record) != keys or record.get("schema_version") != 1 or record.get("record_type") != "goalflow_assessment":
+        raise GoalFlowError("invalid assessment record")
+    if goal_id is not None and record["goal_id"] != goal_id:
+        raise GoalFlowError("assessment Goal identity mismatch")
+    require_id(record["goal_id"], "goal_id")
+    if not HASH_RE.fullmatch(str(record["snapshot_sha256"])) or record["assessment_kind"] not in ASSESSMENT_KINDS or record["authority"] != "advisory" or record["assurance_level"] != "advisory_self_attested" or record["verdict"] not in ASSESSMENT_VERDICTS:
+        raise GoalFlowError("invalid assessment binding/kind/authority/assurance/verdict")
+    if not isinstance(record["sequence"], int) or isinstance(record["sequence"], bool) or record["sequence"] < 1 or (record["supersedes_sha256"] is not None and not HASH_RE.fullmatch(str(record["supersedes_sha256"]))):
+        raise GoalFlowError("invalid assessment order/supersedes")
+    actor = record["assessor"]
+    if not isinstance(actor, dict) or set(actor) != {"type", "actor_id", "identity_assertion"} or actor["type"] not in {"model", "expert"} or actor["identity_assertion"] not in IDENTITY_ASSERTIONS:
+        raise GoalFlowError("invalid assessor self-assertion")
+    require_id(actor["actor_id"], "assessor actor_id")
+    findings = record["findings"]
+    if not isinstance(findings, list) or len(findings) > 100:
+        raise GoalFlowError("assessment findings are invalid or unbounded")
+    finding_ids: list[str] = []
+    for item in findings:
+        if not isinstance(item, dict) or set(item) != {"id", "severity", "summary", "status"}:
+            raise GoalFlowError("assessment findings must be strictly structured")
+        finding_ids.append(require_id(item["id"], "finding id"))
+        if item["severity"] not in FINDING_SEVERITIES or item["status"] not in FINDING_STATUSES or not isinstance(item["summary"], str) or not item["summary"] or len(item["summary"]) > 2000:
+            raise GoalFlowError("assessment finding enum/text is invalid")
+    if len(finding_ids) != len(set(finding_ids)):
+        raise GoalFlowError("assessment finding IDs must be unique")
+    if record["verdict"] == "accept" and any(item["status"] == "open" and item["severity"] in {"blocker", "major"} for item in findings):
+        raise GoalFlowError("accept verdict cannot contain open blocker or major findings")
+    coverage = record["coverage"]
+    if not isinstance(coverage, dict) or set(coverage) != {"run_ids", "paths"} or not isinstance(coverage["run_ids"], list) or not isinstance(coverage["paths"], list):
+        raise GoalFlowError("invalid assessment coverage")
+    for run_id in coverage["run_ids"]:
+        require_id(run_id, "coverage run_id")
+    require_unique_paths(coverage["paths"], "assessment coverage")
+    if coverage["run_ids"] != sorted(set(coverage["run_ids"])) or coverage["paths"] != sorted(coverage["paths"]):
+        raise GoalFlowError("assessment coverage must be sorted and unique")
+    if not isinstance(record["limitations"], list) or len(record["limitations"]) > 20 or any(not isinstance(item, str) or not item or len(item) > 2000 for item in record["limitations"]):
+        raise GoalFlowError("assessment limitations must be bounded strings")
+
+
+def validate_approval_record(record: dict[str, Any], goal_id: str | None = None) -> None:
+    keys = {"schema_version", "record_type", "goal_id", "snapshot_sha256", "sequence", "supersedes_sha256", "approver", "authority", "assurance_level", "decision", "statement", "separation_claim"}
+    if not isinstance(record, dict) or set(record) != keys or record.get("schema_version") != 1 or record.get("record_type") != "goalflow_approval":
+        raise GoalFlowError("invalid approval record")
+    if goal_id is not None and record["goal_id"] != goal_id:
+        raise GoalFlowError("approval Goal identity mismatch")
+    require_id(record["goal_id"], "goal_id")
+    if not HASH_RE.fullmatch(str(record["snapshot_sha256"])) or record["authority"] != "final" or record["assurance_level"] != "final_human_self_attestation" or record["decision"] not in {"approve", "reject", "revoke"} or not isinstance(record["statement"], str) or not record["statement"] or len(record["statement"]) > 4000:
+        raise GoalFlowError("invalid approval binding/authority/assurance/decision")
+    if not isinstance(record["sequence"], int) or isinstance(record["sequence"], bool) or record["sequence"] < 1 or (record["supersedes_sha256"] is not None and not HASH_RE.fullmatch(str(record["supersedes_sha256"]))):
+        raise GoalFlowError("invalid approval order/supersedes")
+    actor = record["approver"]
+    if not isinstance(actor, dict) or set(actor) != {"type", "actor_id", "role", "identity_assertion"} or actor["type"] != "human" or not isinstance(actor["role"], str) or not actor["role"] or len(actor["role"]) > 128 or actor["identity_assertion"] not in IDENTITY_ASSERTIONS:
+        raise GoalFlowError("invalid human approver self-attestation")
+    require_id(actor["actor_id"], "approver actor_id")
+    claim = record["separation_claim"]
+    if not isinstance(claim, dict) or set(claim) != {"claimed_separate", "assurance_level"} or not isinstance(claim["claimed_separate"], bool) or claim["assurance_level"] != "self_attested_unverified":
+        raise GoalFlowError("invalid approval separation claim")
+
+
+def new_assurance_state(policy: dict[str, Any]) -> dict[str, Any]:
+    validate_assurance_policy(policy)
+    return {
+        "policy": policy,
+        "policy_sha256": sha256_bytes(canonical_bytes(policy)),
+        "snapshots": [], "validations": [], "assessments": [], "approvals": [],
+        "counters": {"full_assessments": 0, "targeted_reassessments": 0},
+    }
+
+
+def category_latest(records: list[dict[str, Any]], bindings: list[dict[str, str]], category: Any) -> dict[Any, tuple[dict[str, Any], str]]:
+    latest: dict[Any, tuple[dict[str, Any], str]] = {}
+    for record, binding in zip(records, bindings):
+        latest[category(record)] = (record, binding["sha256"])
+    return latest
+
+
+def validate_ordered_supersedes(records: list[dict[str, Any]], bindings: list[dict[str, str]], category: Any, label: str) -> None:
+    previous: dict[Any, str] = {}
+    for index, (record, binding) in enumerate(zip(records, bindings), 1):
+        key = category(record)
+        if record["sequence"] != index or record["supersedes_sha256"] != previous.get(key):
+            raise GoalFlowError(f"{label} sequence/supersedes relation is invalid")
+        previous[key] = binding["sha256"]
+
+
+def validate_assurance_relations(goal: dict[str, Any], records: dict[str, list[dict[str, Any]]]) -> None:
+    assurance = goal["assurance"]
+    policy = assurance["policy"]
+    snapshots: dict[str, dict[str, Any]] = {}
+    previous_digest: str | None = None
+    for binding, snapshot in zip(assurance["snapshots"], records["snapshots"]):
+        digest = binding["sha256"]
+        if snapshot["policy_sha256"] != assurance["policy_sha256"] or snapshot["supersedes_snapshot_sha256"] != previous_digest:
+            raise GoalFlowError("snapshot policy/lineage relation is invalid")
+        snapshots[digest] = snapshot
+        previous_digest = digest
+    validate_ordered_supersedes(records["validations"], assurance["validations"], lambda item: (item["run_id"], item["manifest_sha256"], item["result_sha256"]), "validation")
+    validate_ordered_supersedes(records["assessments"], assurance["assessments"], lambda item: (item["snapshot_sha256"], item["assessment_kind"]), "assessment")
+    validate_ordered_supersedes(records["approvals"], assurance["approvals"], lambda item: item["snapshot_sha256"], "approval")
+    for validation in records["validations"]:
+        run = goal["runs"].get(validation["run_id"])
+        if not run or validation["stage_id"] != run["stage_id"] or validation["manifest_sha256"] != run["manifest_sha256"] or validation["result_sha256"] != run["result_sha256"]:
+            raise GoalFlowError("validation subject relation is invalid")
+    full_count = sum(item["assessment_kind"] == "full" for item in records["assessments"])
+    targeted_count = sum(item["assessment_kind"] == "targeted" for item in records["assessments"])
+    if assurance["counters"] != {"full_assessments": full_count, "targeted_reassessments": targeted_count}:
+        raise GoalFlowError("assessment counters do not match immutable records")
+    assessment_latest = category_latest(records["assessments"], assurance["assessments"], lambda item: (item["snapshot_sha256"], item["assessment_kind"]))
+    for assessment in records["assessments"]:
+        snapshot = snapshots.get(assessment["snapshot_sha256"])
+        if snapshot is None or assessment["assessor"]["type"] not in policy["assessment"]["assessor_types"]:
+            raise GoalFlowError("assessment policy/snapshot relation is invalid")
+        if policy["assessment"]["limitations_required"] and not assessment["limitations"]:
+            raise GoalFlowError("assessment policy requires explicit limitations")
+        if assessment["assessment_kind"] == "full":
+            expected = {"run_ids": sorted(item["run_id"] for item in snapshot["runs"]), "paths": sorted(item["path"] for item in snapshot["files"])}
+        else:
+            parent_digest = snapshot["supersedes_snapshot_sha256"]
+            parent = snapshots.get(parent_digest) if parent_digest else None
+            parent_effective = assessment_latest.get((parent_digest, "full")) if parent_digest else None
+            if parent is None or parent_effective is None or parent_effective[0]["verdict"] != "accept":
+                raise GoalFlowError("targeted assessment lacks a currently accepted full parent")
+            changed_runs, changed_paths = snapshot_delta(parent, snapshot)
+            expected = {"run_ids": changed_runs, "paths": changed_paths}
+        if assessment["coverage"] != expected:
+            raise GoalFlowError("assessment coverage relation is invalid")
+    for approval in records["approvals"]:
+        if approval["snapshot_sha256"] not in snapshots:
+            raise GoalFlowError("approval snapshot relation is invalid")
+        actor = approval["approver"]
+        settings = policy["approval"]
+        if actor["type"] not in settings["approver_types"] or actor["role"] != settings["required_role"]:
+            raise GoalFlowError("approval policy relation is invalid")
+        if settings["require_separation_claim"] and not approval["separation_claim"]["claimed_separate"]:
+            raise GoalFlowError("approval policy requires an explicit unverified separation claim")
 
 
 def has_accepted_validator(goal: dict[str, Any], stage: dict[str, Any], runtime: Runtime) -> bool:
-    """Prove that this Validation Stage contains an independent accepted Validator."""
+    """Legacy-v1 compatibility only; actor strings are not an identity guarantee."""
     for validator_id in stage.get("run_ids", []):
         validator = goal["runs"].get(validator_id)
         if not isinstance(validator, dict) or validator.get("profile") != "Validator" or validator.get("status") != "succeeded":
@@ -414,7 +1238,7 @@ def has_accepted_validator(goal: dict[str, Any], stage: dict[str, Any], runtime:
         result_ref = validator.get("result_ref")
         if not result_ref:
             continue
-        result = read_json(contained_path(runtime.runtime, result_ref, allow_missing=False), max_bytes=MAX_RESULT_BYTES)
+        result = runtime.bound_object(result_ref, validator.get("result_sha256"), max_bytes=MAX_RESULT_BYTES)
         if result.get("verdict") != "accept" or result.get("verifies_run_id") != subject_id:
             continue
         checks = result.get("checks", [])
@@ -427,10 +1251,250 @@ def has_accepted_validator(goal: dict[str, Any], stage: dict[str, Any], runtime:
 def manifest_input_drift(root: Path, manifest: dict[str, Any]) -> list[str]:
     drift: list[str] = []
     for item in manifest["inputs"]:
-        path = contained_path(root, item["path"], allow_missing=False)
-        if path.stat().st_size != item["bytes"] or sha256_file(path) != item["sha256"]:
+        observed = secure_file_observation(root, item["path"], max_bytes=min(MAX_SINGLE_SCOPED_FILE_BYTES, manifest["limits"]["max_total_bytes"]))
+        if observed["bytes"] != item["bytes"] or observed["sha256"] != item["sha256"]:
             drift.append(item["path"])
     return drift
+
+
+def assurance_bind(value: dict[str, Any], runtime: Runtime) -> dict[str, str]:
+    ref, digest = runtime.object_write(value)
+    return {"ref": ref, "sha256": digest}
+
+
+def assurance_objects(goal: dict[str, Any], runtime: Runtime, collection: str) -> list[dict[str, Any]]:
+    return [runtime.bound_object(item["ref"], item["sha256"]) for item in goal["assurance"][collection]]
+
+
+def run_manifest(run: dict[str, Any], runtime: Runtime) -> dict[str, Any]:
+    manifest = runtime.bound_object(run["manifest_ref"], run["manifest_sha256"])
+    validate_manifest(manifest)
+    return manifest
+
+
+def run_result(run: dict[str, Any], runtime: Runtime) -> dict[str, Any]:
+    if not run.get("result_ref") or not run.get("result_sha256"):
+        raise GoalFlowError(f"Run lacks a bound result: {run['run_id']}")
+    result = runtime.bound_object(run["result_ref"], run["result_sha256"], max_bytes=MAX_RESULT_BYTES)
+    validate_result(result, expected=(run["goal_id"], run["stage_id"], run["run_id"]))
+    return result
+
+
+def run_scope_paths(manifest: dict[str, Any], result: dict[str, Any], policy: dict[str, Any]) -> list[str]:
+    paths = [item["path"] for item in manifest["inputs"]]
+    paths.extend(item["path"] for item in manifest["outputs"] if item["kind"] == "project_deliverable" or policy["coverage"]["include_declared_run_artifacts"])
+    if policy["coverage"]["include_claimed_artifacts"]:
+        paths.extend(result.get("artifacts", []))
+    unique: dict[str, str] = {}
+    for raw in paths:
+        relative = enforce_scoped_path_policy(raw)
+        folded = relative.casefold()
+        if folded in unique and unique[folded] != relative:
+            raise GoalFlowError("Run assurance scope contains a case-insensitive path alias")
+        unique[folded] = relative
+    return sorted(unique.values())
+
+
+def observed_file(root: Path, raw: str, sources: list[str], roles: list[str]) -> dict[str, Any]:
+    item = secure_file_observation(root, raw)
+    item["sources"] = sorted(set(sources))
+    item["roles"] = sorted(set(roles))
+    return item
+
+
+def latest_delivery_scope(goal: dict[str, Any], runtime: Runtime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Derive the authoritative latest delivery scope, including inputs and policy-selected artifacts."""
+    policy = goal["assurance"]["policy"]
+    ordered_runs: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
+    for stage_index, stage_id in enumerate(goal["stage_order"]):
+        stage = goal["stages"][stage_id]
+        for run_index, run_id in enumerate(stage.get("run_ids", [])):
+            run = goal["runs"][run_id]
+            manifest = run_manifest(run, runtime)
+            if any(item["kind"] == "project_deliverable" for item in manifest["outputs"]):
+                ordered_runs.append((stage_index, run_index, run, manifest))
+    latest: dict[str, tuple[int, int, dict[str, Any], dict[str, Any]]] = {}
+    folded_deliverables: dict[str, str] = {}
+    for candidate in ordered_runs:
+        for item in candidate[3]["outputs"]:
+            if item["kind"] == "project_deliverable":
+                folded = item["path"].casefold()
+                prior = folded_deliverables.get(folded)
+                if prior is not None and prior != item["path"]:
+                    raise GoalFlowError("project deliverables contain a case alias")
+                folded_deliverables[folded] = item["path"]
+                latest[item["path"]] = candidate
+    if not latest:
+        raise GoalFlowError("assured Goal snapshot requires at least one declared project deliverable")
+    selected = {candidate[2]["run_id"]: candidate for candidate in latest.values()}
+    run_bindings: list[dict[str, Any]] = []
+    file_metadata: dict[str, dict[str, Any]] = {}
+    folded_paths: dict[str, str] = {}
+
+    def add_file(path: str, run_id: str, role: str) -> None:
+        relative = enforce_scoped_path_policy(path)
+        folded = relative.casefold()
+        prior = folded_paths.get(folded)
+        if prior is not None and prior != relative:
+            raise GoalFlowError("snapshot scope contains a case-insensitive path alias")
+        folded_paths[folded] = relative
+        metadata = file_metadata.setdefault(relative, {"sources": set(), "roles": set()})
+        metadata["sources"].add(run_id)
+        metadata["roles"].add(role)
+
+    for run_id in sorted(selected):
+        _, _, run, manifest = selected[run_id]
+        if run["status"] != "succeeded":
+            raise GoalFlowError(f"latest delivery Run is not succeeded: {run_id}")
+        result = run_result(run, runtime)
+        run_bindings.append({
+            "run_id": run_id, "stage_id": run["stage_id"],
+            "manifest_ref": run["manifest_ref"], "manifest_sha256": run["manifest_sha256"],
+            "result_ref": run["result_ref"], "result_sha256": run["result_sha256"],
+        })
+        output_paths = {item["path"] for item in manifest["outputs"]}
+        for item in manifest["inputs"]:
+            add_file(item["path"], run_id, "manifest_input")
+            if item["path"] not in output_paths:
+                observed = secure_file_observation(runtime.root, item["path"], max_bytes=min(MAX_SINGLE_SCOPED_FILE_BYTES, manifest["limits"]["max_total_bytes"]))
+                if observed["sha256"] != item["sha256"] or observed["bytes"] != item["bytes"]:
+                    raise GoalFlowError(f"manifest input drifted before snapshot: {item['path']}")
+        current_deliverables = {path for path, candidate in latest.items() if candidate[2]["run_id"] == run_id}
+        for item in manifest["outputs"]:
+            if item["kind"] == "project_deliverable" and item["path"] in current_deliverables:
+                add_file(item["path"], run_id, "project_deliverable")
+            elif item["kind"] == "run_artifact" and policy["coverage"]["include_declared_run_artifacts"]:
+                add_file(item["path"], run_id, "run_artifact")
+        if policy["coverage"]["include_claimed_artifacts"]:
+            for raw in result.get("artifacts", []):
+                add_file(raw, run_id, "claimed_artifact")
+    if len(file_metadata) > 100:
+        raise GoalFlowError("snapshot file count exceeds 100")
+    files = [observed_file(runtime.root, path, sorted(meta["sources"]), sorted(meta["roles"])) for path, meta in sorted(file_metadata.items())]
+    if not files or sum(item["bytes"] for item in files) > MAX_TOTAL_SNAPSHOT_BYTES:
+        raise GoalFlowError("assured Goal snapshot is empty or exceeds total byte limit")
+    return run_bindings, files
+
+
+def latest_validation(goal: dict[str, Any], runtime: Runtime, run_binding: dict[str, Any]) -> dict[str, Any] | None:
+    matches = [item for item in assurance_objects(goal, runtime, "validations") if (item["run_id"], item["manifest_sha256"], item["result_sha256"]) == (run_binding["run_id"], run_binding["manifest_sha256"], run_binding["result_sha256"])]
+    return matches[-1] if matches else None
+
+
+def validation_for_run(goal: dict[str, Any], run_binding: dict[str, Any], runtime: Runtime, *, recheck_evidence: bool = True) -> bool:
+    record = latest_validation(goal, runtime, run_binding)
+    if record is None:
+        return False
+    validate_validation_record(record, goal["goal_id"])
+    policy = goal["assurance"]["policy"]["validation"]
+    if record["execution_method"] == "self_attested" and not policy["allow_self_attested"]:
+        return False
+    if any(check["status"] != "passed" for check in record["checks"]):
+        return False
+    if recheck_evidence:
+        for check in record["checks"]:
+            for evidence in check["evidence"]:
+                try:
+                    observed = secure_file_observation(runtime.root, evidence["path"])
+                except GoalFlowError:
+                    return False
+                if observed["bytes"] != evidence["bytes"] or observed["sha256"] != evidence["sha256"]:
+                    return False
+    return True
+
+
+def snapshot_content_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Canonical content identity excludes only append-lineage metadata."""
+    return {key: snapshot[key] for key in ("schema_version", "record_type", "goal_id", "policy_sha256", "runs", "files", "limits")}
+
+
+def build_goal_snapshot(goal: dict[str, Any], runtime: Runtime) -> dict[str, Any]:
+    assurance = goal["assurance"]
+    runs, files = latest_delivery_scope(goal, runtime)
+    if assurance["policy"]["validation"]["required"]:
+        missing = [item["run_id"] for item in runs if not validation_for_run(goal, item, runtime)]
+        if missing:
+            raise GoalFlowError(f"snapshot Runs lack current passing tool validation: {missing}")
+    parent = assurance["snapshots"][-1]["sha256"] if assurance["snapshots"] else None
+    snapshot = {
+        "schema_version": 1, "record_type": "goalflow_goal_snapshot", "goal_id": goal["goal_id"],
+        "policy_sha256": assurance["policy_sha256"], "supersedes_snapshot_sha256": parent,
+        "runs": runs, "files": files,
+        "limits": {"max_files": 100, "max_single_file_bytes": MAX_SINGLE_SCOPED_FILE_BYTES, "max_total_bytes": MAX_TOTAL_SNAPSHOT_BYTES},
+    }
+    validate_goal_snapshot(snapshot, goal["goal_id"])
+    if assurance["snapshots"]:
+        previous_binding = assurance["snapshots"][-1]
+        previous = runtime.bound_object(previous_binding["ref"], previous_binding["sha256"])
+        validate_goal_snapshot(previous, goal["goal_id"])
+        if canonical_bytes(snapshot_content_payload(previous)) == canonical_bytes(snapshot_content_payload(snapshot)):
+            raise GoalFlowError("successor snapshot has no substantive Run/file/object scope change")
+    return snapshot
+
+
+def current_snapshot(goal: dict[str, Any], runtime: Runtime) -> tuple[dict[str, Any], str]:
+    bindings = goal["assurance"]["snapshots"]
+    if not bindings:
+        raise GoalFlowError("assessment/approval/completion requires an explicit Goal snapshot")
+    binding = bindings[-1]
+    snapshot = runtime.bound_object(binding["ref"], binding["sha256"])
+    validate_goal_snapshot(snapshot, goal["goal_id"])
+    return snapshot, binding["sha256"]
+
+
+def reverify_snapshot(goal: dict[str, Any], snapshot: dict[str, Any], digest: str, runtime: Runtime) -> None:
+    if sha256_bytes(canonical_bytes(snapshot)) != digest or snapshot["policy_sha256"] != goal["assurance"]["policy_sha256"]:
+        raise GoalFlowError("Goal snapshot identity/policy mismatch")
+    expected_runs, expected_files = latest_delivery_scope(goal, runtime)
+    if snapshot["runs"] != expected_runs:
+        raise GoalFlowError("Goal delivery Run scope changed; rebuild snapshot")
+    if snapshot["files"] != expected_files:
+        raise GoalFlowError("Goal snapshot files changed; rebuild and reassess")
+    for item in snapshot["runs"]:
+        runtime.bound_object(item["manifest_ref"], item["manifest_sha256"])
+        runtime.bound_object(item["result_ref"], item["result_sha256"], max_bytes=MAX_RESULT_BYTES)
+    if goal["assurance"]["policy"]["validation"]["required"]:
+        missing = [item["run_id"] for item in snapshot["runs"] if not validation_for_run(goal, item, runtime)]
+        if missing:
+            raise GoalFlowError(f"snapshot validation missing, superseded, non-tool, failed, or evidence drifted: {missing}")
+
+
+def snapshot_delta(previous: dict[str, Any], current: dict[str, Any]) -> tuple[list[str], list[str]]:
+    previous_files = {item["path"]: (item["sha256"], item["bytes"], item["sources"], item["roles"]) for item in previous["files"]}
+    current_files = {item["path"]: (item["sha256"], item["bytes"], item["sources"], item["roles"]) for item in current["files"]}
+    changed_paths = sorted(path for path in set(previous_files) | set(current_files) if previous_files.get(path) != current_files.get(path))
+    previous_runs = {item["run_id"]: (item["manifest_sha256"], item["result_sha256"]) for item in previous["runs"]}
+    current_runs = {item["run_id"]: (item["manifest_sha256"], item["result_sha256"]) for item in current["runs"]}
+    changed_runs = sorted(run_id for run_id in set(previous_runs) | set(current_runs) if previous_runs.get(run_id) != current_runs.get(run_id))
+    return changed_runs, changed_paths
+
+
+def effective_assessment_kind(goal: dict[str, Any], runtime: Runtime, snapshot_digest: str, kind: str) -> dict[str, Any] | None:
+    records = [item for item in assurance_objects(goal, runtime, "assessments") if item["snapshot_sha256"] == snapshot_digest and item["assessment_kind"] == kind]
+    return records[-1] if records else None
+
+
+def effective_assessment(goal: dict[str, Any], runtime: Runtime, snapshot_digest: str) -> dict[str, Any] | None:
+    latest = [item for kind in sorted(ASSESSMENT_KINDS) if (item := effective_assessment_kind(goal, runtime, snapshot_digest, kind)) is not None]
+    accepted = [item for item in latest if item["verdict"] == "accept"]
+    return max(accepted, key=lambda item: item["sequence"]) if accepted else None
+
+
+def effective_approval(goal: dict[str, Any], runtime: Runtime, snapshot_digest: str) -> dict[str, Any] | None:
+    records = [item for item in assurance_objects(goal, runtime, "approvals") if item["snapshot_sha256"] == snapshot_digest]
+    return records[-1] if records else None
+
+
+def assurance_completion_gate(goal: dict[str, Any], runtime: Runtime) -> None:
+    snapshot, digest = current_snapshot(goal, runtime)
+    reverify_snapshot(goal, snapshot, digest, runtime)
+    policy = goal["assurance"]["policy"]
+    assessment = effective_assessment(goal, runtime, digest)
+    if policy["assessment"]["required"] and assessment is None:
+        raise GoalFlowError("Goal completion requires a current accepted assessment of the current snapshot")
+    approval = effective_approval(goal, runtime, digest)
+    if policy["approval"]["required"] and (approval is None or approval["decision"] != "approve"):
+        raise GoalFlowError("Goal completion requires the latest final self-attestation to approve the current snapshot")
 
 
 def classify_legacy_snapshot(snapshot: dict[str, Any]) -> str:
@@ -459,13 +1523,15 @@ def classify_legacy_snapshot(snapshot: dict[str, Any]) -> str:
 
 
 def snapshot_observation(root: Path, entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
-    observed: list[dict[str, Any]] = []
-    for entry in sorted(entries, key=lambda item: item.get("path", "")):
-        path_text = safe_relative(entry.get("path", ""))
-        path = contained_path(root, path_text, allow_missing=False)
-        if path.is_symlink() or not path.is_file():
-            raise GoalFlowError(f"migration source must be a regular non-symlink file: {path_text}")
-        observed.append({"path": path_text, "bytes": path.stat().st_size, "sha256": sha256_file(path)})
+    if not isinstance(entries, list) or len(entries) > 100:
+        raise GoalFlowError("migration snapshot source count is invalid or unbounded")
+    raw_paths = [entry.get("path", "") for entry in entries if isinstance(entry, dict)]
+    if len(raw_paths) != len(entries):
+        raise GoalFlowError("migration snapshot entries must be objects")
+    require_unique_paths(raw_paths, "migration snapshot")
+    observed = [secure_file_observation(root, path) for path in sorted(raw_paths)]
+    if sum(item["bytes"] for item in observed) > MAX_TOTAL_SNAPSHOT_BYTES:
+        raise GoalFlowError("migration snapshot exceeds total byte limit")
     return observed, sha256_bytes(canonical_bytes(observed))
 
 
@@ -527,8 +1593,12 @@ def command_init(args: argparse.Namespace) -> dict[str, Any]:
     root = Path(args.project_root).resolve(strict=True)
     runtime = root / ".codex-runtime"
     if args.init_action == "plan":
-        if runtime.exists():
-            raise GoalFlowError("runtime already exists")
+        try:
+            os.lstat(runtime)
+        except FileNotFoundError:
+            secure_path_components(root, runtime, allow_missing=True)
+        else:
+            raise GoalFlowError("runtime already exists or is a symlink/junction/reparse point")
         state = empty_runtime(root, args.runtime_id)
         plan = {
             "schema_version": 1, "record_type": "goalflow_init_plan",
@@ -542,32 +1612,69 @@ def command_init(args: argparse.Namespace) -> dict[str, Any]:
     computed = sha256_bytes(canonical_bytes(plan))
     if supplied != computed or args.confirm_sha != computed:
         raise GoalFlowError("initialization plan confirmation mismatch")
-    if runtime.exists() or runtime.is_symlink():
-        raise GoalFlowError("refusing existing or symlink runtime")
+    try:
+        os.lstat(runtime)
+    except FileNotFoundError:
+        secure_path_components(root, runtime, allow_missing=True)
+    else:
+        raise GoalFlowError("refusing existing runtime symlink/junction/reparse target")
     staging = root / f".codex-runtime.tmp-{uuid.uuid4().hex}"
+    secure_path_components(root, staging, allow_missing=True)
     try:
         (staging / "objects" / "sha256").mkdir(parents=True)
+        secure_path_components(root, staging, expect_directory=True)
+        secure_path_components(root, staging / "objects", expect_directory=True)
+        secure_path_components(root, staging / "objects" / "sha256", expect_directory=True)
+        secure_path_components(root, staging / "state.json", allow_missing=True)
         atomic_json(staging / "state.json", plan["state"], refuse_existing=True)
+        secure_path_components(root, staging / "state.json", expect_directory=False)
         fsync_dir(staging)
+        try:
+            os.lstat(runtime)
+        except FileNotFoundError:
+            pass
+        else:
+            raise GoalFlowError("runtime target appeared during initialization")
         os.rename(staging, runtime)
+        Runtime(root).validate_layout()
         fsync_dir(root)
     finally:
-        if staging.exists():
+        try:
+            os.lstat(staging)
+        except FileNotFoundError:
+            pass
+        else:
+            secure_path_components(root, staging, expect_directory=True)
             shutil.rmtree(staging)
     return {"status": "initialized", "revision": 0, "runtime": str(runtime)}
 
 
+def runtime_for_args(args: argparse.Namespace) -> Runtime:
+    explicit_legacy_entry = (getattr(args, "command", None) == "accept" or getattr(args, "goal_action", None) in {"create-legacy", "assurance-enable"})
+    allow_legacy = getattr(args, "compatibility_mode", None) == "legacy-v1" or explicit_legacy_entry
+    return Runtime(Path(args.project_root), allow_legacy_v1=allow_legacy)
+
+
 def command_read(args: argparse.Namespace) -> dict[str, Any]:
-    runtime = Runtime(Path(args.project_root))
+    runtime = runtime_for_args(args)
     state = runtime.load()
     if args.command == "inspect":
         return {"runtime_id": state["runtime_id"], "revision": state["revision"], "selected_goal_id": state["selected_goal_id"], "goal_count": len(state["goals"]), "writer_slot": state["writer_slot"]}
     if args.command == "list-goals":
-        return {"revision": state["revision"], "goals": [{"goal_id": key, "status": value["status"], "revision": value["revision"]} for key, value in sorted(state["goals"].items())]}
+        goals = []
+        for key, value in sorted(state["goals"].items()):
+            goal = runtime.goal(state, key)
+            goals.append({"goal_id": key, "status": value["status"], "revision": value["revision"], "format": "assurance-v2" if goal.get("format_version") == 2 else COMPATIBILITY_FORMAT_LABEL})
+        return {"revision": state["revision"], "goals": goals}
     if args.command == "validate":
+        snapshots_reverified = 0
         for goal_id in sorted(state["goals"]):
-            runtime.goal(state, goal_id)
-        return {"status": "valid", "revision": state["revision"], "goals_validated": len(state["goals"])}
+            goal = runtime.goal(state, goal_id)
+            if goal.get("assurance") is not None and goal["assurance"]["snapshots"]:
+                snapshot, digest = current_snapshot(goal, runtime)
+                reverify_snapshot(goal, snapshot, digest, runtime)
+                snapshots_reverified += 1
+        return {"status": "valid", "revision": state["revision"], "goals_validated": len(state["goals"]), "snapshots_reverified": snapshots_reverified}
     goal_id = args.goal_id or state["selected_goal_id"]
     if goal_id is None:
         if len(state["goals"]) == 1:
@@ -581,20 +1688,53 @@ def command_read(args: argparse.Namespace) -> dict[str, Any]:
     return {"goal_id": goal_id, "goal_status": goal["status"], "current_stage_id": current, "unfinished_run_ids": active_runs, "writer_slot": state["writer_slot"], "next_action": action}
 
 
+def policy_from_args(args: argparse.Namespace, *, default_paper: bool = False) -> dict[str, Any] | None:
+    profile = getattr(args, "assurance_profile", None)
+    policy_path = getattr(args, "assurance_policy", None)
+    if profile and policy_path:
+        raise GoalFlowError("choose either assurance profile or policy file")
+    if profile == "paper-review-v1" or (default_paper and not policy_path):
+        return paper_assurance_policy()
+    if policy_path:
+        policy = normalize_policy_profile(read_json(Path(policy_path).resolve(strict=True)))
+        validate_assurance_policy(policy)
+        return policy
+    return None
+
+
 def command_goal(args: argparse.Namespace) -> dict[str, Any]:
-    runtime = Runtime(Path(args.project_root))
+    runtime = runtime_for_args(args)
     with runtime.mutation(f"goal {args.goal_action}", args.expected_revision) as state:
         base = state["revision"]
-        if args.goal_action == "create":
+        if args.goal_action in {"create", "create-legacy"}:
             require_id(args.goal_id, "goal_id")
             if args.goal_id in state["goals"]:
                 raise GoalFlowError("Goal already exists")
             goal = {"schema_version": 1, "record_type": "goalflow_goal", "goal_id": args.goal_id, "objective": args.objective, "status": "draft", "revision": 0, "stage_order": [], "stages": {}, "runs": {}, "current_stage_id": None, "issues": []}
+            if args.goal_action == "create":
+                policy = policy_from_args(args, default_paper=True)
+                goal["format_version"] = ASSURANCE_GOAL_FORMAT_VERSION
+                goal["assurance"] = new_assurance_state(policy)
+            elif args.compatibility_confirm != "legacy-v1":
+                raise GoalFlowError("legacy Goal creation requires --compatibility-confirm legacy-v1")
             runtime.commit_goal(state, goal, base_revision=base)
         elif args.goal_action == "select":
             runtime.goal(state, args.goal_id)
             state["selected_goal_id"] = args.goal_id
             runtime.commit(state, base_revision=base)
+        elif args.goal_action == "assurance-enable":
+            goal = runtime.goal(state, args.goal_id)
+            if goal.get("assurance") is not None:
+                raise GoalFlowError("Goal assurance is already enabled")
+            if goal["status"] in {"completed", "cancelled", "archived"}:
+                raise GoalFlowError("cannot enable assurance on a terminal Goal")
+            policy = policy_from_args(args)
+            if policy is None:
+                raise GoalFlowError("assurance-enable requires a profile or policy")
+            goal["format_version"] = ASSURANCE_GOAL_FORMAT_VERSION
+            goal["assurance"] = new_assurance_state(policy)
+            goal["revision"] += 1
+            runtime.commit_goal(state, goal, base_revision=base)
         else:
             goal = runtime.goal(state, args.goal_id)
             if goal["status"] not in {"completed", "cancelled"}:
@@ -606,7 +1746,7 @@ def command_goal(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_stage(args: argparse.Namespace) -> dict[str, Any]:
-    runtime = Runtime(Path(args.project_root))
+    runtime = runtime_for_args(args)
     with runtime.mutation(f"stage {args.stage_action}", args.expected_revision) as state:
         base = state["revision"]
         goal = runtime.goal(state, args.goal_id)
@@ -626,11 +1766,14 @@ def command_stage(args: argparse.Namespace) -> dict[str, Any]:
             if not stage or stage["status"] != "pending":
                 raise GoalFlowError("Stage is not pending")
             if stage["kind"] == "completed":
-                previous = goal["stages"].get(goal["stage_order"][-2]) if len(goal["stage_order"]) > 1 else None
-                if not previous or previous["kind"] != "validation" or previous["status"] != "succeeded":
-                    raise GoalFlowError("Completed Stage requires succeeded Validation predecessor")
-                if not has_accepted_validator(goal, previous, runtime):
-                    raise GoalFlowError("Goal completion requires a distinct accepted Validator Run")
+                if goal.get("assurance") is not None:
+                    assurance_completion_gate(goal, runtime)
+                else:
+                    previous = goal["stages"].get(goal["stage_order"][-2]) if len(goal["stage_order"]) > 1 else None
+                    if not previous or previous["kind"] != "validation" or previous["status"] != "succeeded":
+                        raise GoalFlowError("Completed Stage requires succeeded Validation predecessor")
+                    if not has_accepted_validator(goal, previous, runtime):
+                        raise GoalFlowError("Goal completion requires a distinct accepted Validator Run")
                 stage["status"] = "succeeded"
                 goal["status"] = "completed"
             else:
@@ -645,7 +1788,7 @@ def command_stage(args: argparse.Namespace) -> dict[str, Any]:
             allowed = {"active": {"awaiting_validation", "succeeded", "blocked", "failed", "cancelled"}, "awaiting_validation": {"succeeded", "blocked", "failed"}, "blocked": {"active", "failed", "cancelled"}}
             if args.status not in allowed.get(stage["status"], set()):
                 raise GoalFlowError("illegal Stage transition")
-            if stage["kind"] == "validation" and args.status == "succeeded" and not has_accepted_validator(goal, stage, runtime):
+            if stage["kind"] == "validation" and args.status == "succeeded" and goal.get("assurance") is None and not has_accepted_validator(goal, stage, runtime):
                 raise GoalFlowError("Validation Stage success requires a distinct accepted Validator Run")
             stage["status"] = args.status
             stage["revision"] += 1
@@ -655,7 +1798,7 @@ def command_stage(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_run(args: argparse.Namespace) -> dict[str, Any]:
-    runtime = Runtime(Path(args.project_root))
+    runtime = runtime_for_args(args)
     with runtime.mutation(f"run {args.run_action}", args.expected_revision) as state:
         base = state["revision"]
         goal = runtime.goal(state, args.goal_id)
@@ -674,6 +1817,8 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
                 raise GoalFlowError("Run Manifest identity mismatch")
             if manifest["project_root_identity"] != project_identity(runtime.root) or manifest_input_drift(runtime.root, manifest):
                 raise GoalFlowError("Run Manifest input/root drift")
+            if goal.get("assurance") is not None and not manifest["inputs"] and not manifest["outputs"]:
+                raise GoalFlowError("assured Runs require a non-empty manifest scope")
             manifest_ref, manifest_hash = runtime.object_write(manifest)
             run = {"schema_version": 1, "record_type": "goalflow_run", "goal_id": args.goal_id, "stage_id": args.stage_id, "run_id": args.run_id, "objective": args.objective, "profile": args.profile, "actor_id": args.actor_id, "leaf_only": True, "writer": args.writer, "status": "prepared", "revision": 0, "manifest_ref": manifest_ref, "manifest_sha256": manifest_hash, "result_ref": None, "result_sha256": None, "retry_of": args.retry_of, "verifies_run_id": args.verifies_run_id}
             goal["runs"][args.run_id] = run
@@ -682,7 +1827,7 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
             run = goal["runs"].get(args.run_id)
             if not run or run["status"] != "prepared":
                 raise GoalFlowError("Run is not prepared")
-            manifest = read_json(contained_path(runtime.runtime, run["manifest_ref"], allow_missing=False))
+            manifest = run_manifest(run, runtime)
             if manifest_input_drift(runtime.root, manifest):
                 raise GoalFlowError("Run input drift")
             if run["writer"]:
@@ -697,6 +1842,11 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
                 raise GoalFlowError("Run is not running")
             result = read_json(Path(args.result).resolve(strict=True), max_bytes=MAX_RESULT_BYTES)
             validate_result(result, expected=(args.goal_id, args.stage_id, args.run_id))
+            if goal.get("assurance") is not None:
+                for artifact in result.get("artifacts", []):
+                    if not isinstance(artifact, str) or not artifact:
+                        raise GoalFlowError("assured Run Result artifacts must be project-relative path strings")
+                    enforce_scoped_path_policy(artifact)
             if run["writer"] and state["writer_slot"] is None:
                 raise GoalFlowError("writer checkpoint requires held writer slot")
             result_ref, result_hash = runtime.object_write(result)
@@ -710,7 +1860,7 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_lock(args: argparse.Namespace) -> dict[str, Any]:
-    runtime = Runtime(Path(args.project_root))
+    runtime = runtime_for_args(args)
     with runtime.mutation(f"lock {args.lock_action}", args.expected_revision) as state:
         base = state["revision"]
         if args.lock_action == "acquire":
@@ -720,9 +1870,9 @@ def command_lock(args: argparse.Namespace) -> dict[str, Any]:
             run = goal["runs"].get(args.run_id)
             if not run or run["stage_id"] != args.stage_id or run["status"] != "prepared" or not run["writer"]:
                 raise GoalFlowError("writer Run is not prepared")
-            manifest = read_json(contained_path(runtime.runtime, run["manifest_ref"], allow_missing=False))
+            manifest = run_manifest(run, runtime)
             declared = normalize_targets([item["path"] for item in manifest["outputs"] if item["kind"] == "project_deliverable"])
-            targets = normalize_targets(args.target)
+            targets = normalize_cli_targets(args.target)
             if targets != declared:
                 raise GoalFlowError("writer targets do not exactly match Run Manifest")
             state["writer_slot"] = {"goal_id": args.goal_id, "stage_id": args.stage_id, "run_id": args.run_id, "targets": targets, "targets_sha256": targets_digest(targets)}
@@ -743,12 +1893,14 @@ def command_lock(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_accept(args: argparse.Namespace) -> dict[str, Any]:
-    runtime = Runtime(Path(args.project_root))
+    runtime = runtime_for_args(args)
     with runtime.mutation("accept record", args.expected_revision) as state:
         base = state["revision"]
         if state["writer_slot"] is not None:
             raise GoalFlowError("acceptance is blocked while writer slot is held")
         goal = runtime.goal(state, args.goal_id)
+        if goal.get("assurance") is not None:
+            raise GoalFlowError("legacy accept entry point is forbidden for format_version 2 assurance Goals")
         validator = goal["runs"].get(args.validator_run_id)
         subject = goal["runs"].get(args.subject_run_id)
         if not validator or not subject or validator["run_id"] == subject["run_id"] or validator.get("actor_id") == subject.get("actor_id"):
@@ -757,7 +1909,7 @@ def command_accept(args: argparse.Namespace) -> dict[str, Any]:
             raise GoalFlowError("acceptance requires the Validator profile")
         if validator.get("verifies_run_id") != subject["run_id"] or validator["status"] != "succeeded":
             raise GoalFlowError("validator Run is not a succeeded verifier of subject")
-        result = read_json(contained_path(runtime.runtime, validator["result_ref"], allow_missing=False), max_bytes=MAX_RESULT_BYTES)
+        result = run_result(validator, runtime)
         if result.get("verdict") != args.verdict or result.get("verifies_run_id") != subject["run_id"]:
             raise GoalFlowError("validator result verdict mismatch")
         if args.verdict == "accept":
@@ -773,6 +1925,258 @@ def command_accept(args: argparse.Namespace) -> dict[str, Any]:
         goal["revision"] += 1
         runtime.commit_goal(state, goal, base_revision=base)
     return {"status": "recorded", "verdict": args.verdict, "subject_run_id": args.subject_run_id, "revision": args.expected_revision + 1}
+
+
+def execute_bounded_process(argv: list[str], cwd: Path) -> tuple[int, bool, bool, dict[str, Any], dict[str, Any]]:
+    """Drain pipes concurrently and terminate promptly on timeout or per-stream output overflow."""
+    try:
+        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
+    except OSError as exc:
+        raise GoalFlowError(f"unable to start validation executable: {exc}") from exc
+    output_limit = threading.Event()
+    results: dict[str, dict[str, Any]] = {}
+
+    def drain(name: str, handle: Any) -> None:
+        digest = hashlib.sha256()
+        captured = hashlib.sha256()
+        total = 0
+        captured_bytes = 0
+        while True:
+            chunk = handle.read(64 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+            remaining = MAX_VALIDATION_OUTPUT_BYTES - captured_bytes
+            if remaining > 0:
+                prefix = chunk[:remaining]
+                captured.update(prefix)
+                captured_bytes += len(prefix)
+            if total > MAX_VALIDATION_OUTPUT_BYTES and not output_limit.is_set():
+                output_limit.set()
+                with contextlib.suppress(OSError):
+                    process.kill()
+        handle.close()
+        results[name] = {"sha256": digest.hexdigest(), "bytes": total, "captured_sha256": captured.hexdigest(), "captured_bytes": captured_bytes, "truncated": captured_bytes < total}
+
+    assert process.stdout is not None and process.stderr is not None
+    threads = [threading.Thread(target=drain, args=("stdout", process.stdout), daemon=True), threading.Thread(target=drain, args=("stderr", process.stderr), daemon=True)]
+    for thread in threads:
+        thread.start()
+    timeout = False
+    try:
+        exit_code = process.wait(timeout=MAX_VALIDATION_SECONDS)
+    except subprocess.TimeoutExpired:
+        timeout = True
+        with contextlib.suppress(OSError):
+            process.kill()
+        exit_code = process.wait(timeout=10)
+    for thread in threads:
+        thread.join(timeout=10)
+    if any(thread.is_alive() for thread in threads) or set(results) != {"stdout", "stderr"}:
+        raise GoalFlowError("unable to bound validation command output")
+    return exit_code, timeout, output_limit.is_set(), results["stdout"], results["stderr"]
+
+
+def hash_executable(path: Path) -> str:
+    resolved = path.resolve(strict=True)
+    observed = os.lstat(resolved)
+    if stat.S_ISLNK(observed.st_mode) or is_reparse_stat(observed) or not stat.S_ISREG(observed.st_mode):
+        raise GoalFlowError("validation executable must resolve to a regular non-reparse file")
+    if observed.st_size > 256 * 1024 * 1024:
+        raise GoalFlowError("validation executable exceeds 256 MiB")
+    before = resolved.stat()
+    digest = sha256_file(resolved)
+    after = resolved.stat()
+    if not same_file_observation(before, after):
+        raise GoalFlowError("validation executable changed while hashing")
+    return digest
+
+
+def execute_validation_check(runtime: Runtime, check_id: str, command_path: Path, expected_paths: list[str]) -> dict[str, Any]:
+    supplied = read_json(command_path, max_bytes=32_768)
+    if set(supplied) != {"argv", "evidence"}:
+        raise GoalFlowError("validation command must contain only argv and evidence")
+    argv = supplied["argv"]
+    if not isinstance(argv, list) or not argv or len(argv) > MAX_VALIDATION_ARGS or any(not isinstance(arg, str) or not arg or len(arg.encode("utf-8")) > MAX_VALIDATION_ARG_BYTES for arg in argv):
+        raise GoalFlowError("validation argv is empty or exceeds command limits")
+    if Path(argv[0]).name.casefold() in FORBIDDEN_VALIDATION_EXECUTABLES:
+        raise GoalFlowError("shell executables are forbidden; provide a direct argv command")
+    executable_text = shutil.which(argv[0]) if not Path(argv[0]).is_absolute() else argv[0]
+    if not executable_text:
+        raise GoalFlowError("validation executable was not found")
+    executable = Path(executable_text).resolve(strict=True)
+    executable_digest = hash_executable(executable)
+    evidence_paths = sorted(require_unique_paths(supplied["evidence"], "validation evidence")) if isinstance(supplied["evidence"], list) else []
+    if evidence_paths != expected_paths:
+        raise GoalFlowError("validation evidence paths must exactly cover the Run assurance scope")
+    exit_code, timeout, output_limit, stdout, stderr = execute_bounded_process([str(executable), *argv[1:]], runtime.root)
+    failure_reason = "timeout" if timeout else ("output_limit" if output_limit else ("nonzero_exit" if exit_code != 0 else None))
+    evidence = [secure_file_observation(runtime.root, path) for path in evidence_paths]
+    if sum(item["bytes"] for item in evidence) > MAX_VALIDATION_EVIDENCE_BYTES:
+        raise GoalFlowError("validation evidence exceeds total byte limit")
+    return {
+        "id": require_id(check_id, "check id"), "status": "passed" if failure_reason is None else "failed",
+        "exit_code": exit_code, "failure_reason": failure_reason,
+        "argv": argv, "executable": str(executable), "executable_sha256": executable_digest,
+        "stdout": stdout, "stderr": stderr, "evidence": evidence,
+    }
+
+
+def stamp_record_order(record: dict[str, Any], goal: dict[str, Any], runtime: Runtime, collection: str, category: Any) -> None:
+    prior_records = assurance_objects(goal, runtime, collection)
+    bindings = goal["assurance"][collection]
+    record["sequence"] = len(prior_records) + 1
+    record["supersedes_sha256"] = None
+    wanted = category(record)
+    for prior, binding in zip(prior_records, bindings):
+        if category(prior) == wanted:
+            record["supersedes_sha256"] = binding["sha256"]
+
+
+def command_assurance(args: argparse.Namespace) -> dict[str, Any]:
+    runtime = runtime_for_args(args)
+    validation_passed: bool | None = None
+    with runtime.mutation(f"assurance {args.assurance_action}", args.expected_revision) as state:
+        base = state["revision"]
+        if state["writer_slot"] is not None:
+            raise GoalFlowError("assurance mutation is blocked while writer slot is held")
+        goal = runtime.goal(state, args.goal_id)
+        if goal.get("format_version") != ASSURANCE_GOAL_FORMAT_VERSION or goal.get("assurance") is None:
+            raise GoalFlowError("Goal is legacy-v1; use the explicit assurance-enable compatibility migration")
+        if goal["status"] in {"completed", "cancelled", "archived"}:
+            raise GoalFlowError("assurance records cannot be added to a terminal Goal")
+        assurance = goal["assurance"]
+        if args.assurance_action in {"validation-run", "validation-record"}:
+            run = goal["runs"].get(args.run_id)
+            if not run or run["status"] not in {"awaiting_validation", "succeeded"}:
+                raise GoalFlowError("validation subject must have a ready Run Result")
+            result = run_result(run, runtime)
+            manifest = run_manifest(run, runtime)
+            expected_paths = run_scope_paths(manifest, result, assurance["policy"])
+            if not expected_paths:
+                raise GoalFlowError("validation subject has empty evidence scope")
+            if args.assurance_action == "validation-run":
+                check = execute_validation_check(runtime, args.check_id, Path(args.command_file).resolve(strict=True), expected_paths)
+                method = "tool_executed"
+                level = "tool_executed_local"
+            else:
+                supplied = read_json(Path(args.checks).resolve(strict=True))
+                if set(supplied) != {"checks"} or not isinstance(supplied["checks"], list) or not supplied["checks"]:
+                    raise GoalFlowError("self-attested validation input requires non-empty checks")
+                checks: list[dict[str, Any]] = []
+                for item in supplied["checks"]:
+                    if not isinstance(item, dict) or set(item) != {"id", "status", "exit_code", "evidence"} or item["status"] != "passed" or item["exit_code"] != 0:
+                        raise GoalFlowError("self-attested checks must explicitly claim passed with exit code zero")
+                    checks.append({
+                        "id": item["id"], "status": "passed", "exit_code": 0, "failure_reason": None,
+                        "argv": None, "executable": None, "executable_sha256": None, "stdout": None, "stderr": None,
+                        "evidence": item["evidence"],
+                    })
+                check = None
+                method = "self_attested"
+                level = "self_attested_unverified"
+            record = {
+                "schema_version": 1, "record_type": "goalflow_validation", "goal_id": goal["goal_id"],
+                "stage_id": run["stage_id"], "run_id": run["run_id"],
+                "manifest_sha256": run["manifest_sha256"], "result_sha256": run["result_sha256"],
+                "execution_method": method, "assurance_level": level,
+                "checks": [check] if check is not None else checks,
+            }
+            stamp_record_order(record, goal, runtime, "validations", lambda item: (item["run_id"], item["manifest_sha256"], item["result_sha256"]))
+            validate_validation_record(record, goal["goal_id"])
+            actual_paths = sorted(item["path"] for item in record["checks"] for item in item["evidence"])
+            if actual_paths != expected_paths:
+                raise GoalFlowError("validation evidence must exactly cover the Run assurance scope")
+            for item in (evidence for check_item in record["checks"] for evidence in check_item["evidence"]):
+                observed = secure_file_observation(runtime.root, item["path"])
+                if observed["bytes"] != item["bytes"] or observed["sha256"] != item["sha256"]:
+                    raise GoalFlowError("validation evidence does not match the securely observed file")
+            assurance["validations"].append(assurance_bind(record, runtime))
+            validation_passed = all(item["status"] == "passed" for item in record["checks"]) and (method == "tool_executed" or assurance["policy"]["validation"]["allow_self_attested"])
+            if validation_passed and run["status"] == "awaiting_validation":
+                run["status"] = "succeeded"
+                run["revision"] += 1
+        elif args.assurance_action == "snapshot-create":
+            snapshot = build_goal_snapshot(goal, runtime)
+            binding = assurance_bind(snapshot, runtime)
+            assurance["snapshots"].append(binding)
+        elif args.assurance_action == "assessment-record":
+            snapshot, snapshot_digest = current_snapshot(goal, runtime)
+            reverify_snapshot(goal, snapshot, snapshot_digest, runtime)
+            record = read_json(Path(args.record).resolve(strict=True))
+            expected_input_keys = {"schema_version", "record_type", "goal_id", "snapshot_sha256", "assessment_kind", "assessor", "authority", "assurance_level", "findings", "coverage", "limitations", "verdict"}
+            if set(record) != expected_input_keys:
+                raise GoalFlowError("assessment input fields are incomplete or attempt to control ordering")
+            stamp_record_order(record, goal, runtime, "assessments", lambda item: (item["snapshot_sha256"], item["assessment_kind"]))
+            validate_assessment_record(record, goal["goal_id"])
+            if record["snapshot_sha256"] != snapshot_digest:
+                raise GoalFlowError("assessment must bind the current Goal snapshot")
+            policy = assurance["policy"]["assessment"]
+            if record["assessor"]["type"] not in policy["assessor_types"]:
+                raise GoalFlowError("assessment actor type violates policy")
+            if policy["limitations_required"] and not record["limitations"]:
+                raise GoalFlowError("assessment policy requires explicit limitations")
+            all_runs = sorted(item["run_id"] for item in snapshot["runs"])
+            all_paths = sorted(item["path"] for item in snapshot["files"])
+            if record["assessment_kind"] == "full":
+                if assurance["counters"]["full_assessments"] >= assurance["policy"]["budget"]["max_full_assessments"]:
+                    raise GoalFlowError("full assessment budget exhausted")
+                if record["coverage"] != {"run_ids": all_runs, "paths": all_paths}:
+                    raise GoalFlowError("full assessment must cover every snapshot Run and file")
+                assurance["counters"]["full_assessments"] += 1
+            else:
+                if assurance["counters"]["targeted_reassessments"] >= assurance["policy"]["budget"]["max_targeted_reassessments"]:
+                    raise GoalFlowError("targeted reassessment budget exhausted")
+                parent_digest = snapshot["supersedes_snapshot_sha256"]
+                if parent_digest is None:
+                    raise GoalFlowError("targeted reassessment requires a previous snapshot")
+                parent_bindings = [item for item in assurance["snapshots"] if item["sha256"] == parent_digest]
+                if not parent_bindings:
+                    raise GoalFlowError("targeted reassessment parent snapshot is missing")
+                parent = runtime.bound_object(parent_bindings[-1]["ref"], parent_bindings[-1]["sha256"])
+                parent_full = effective_assessment_kind(goal, runtime, parent_digest, "full")
+                if parent_full is None or parent_full["verdict"] != "accept":
+                    raise GoalFlowError("targeted reassessment requires a currently accepted full assessment of its parent")
+                changed_runs, changed_paths = snapshot_delta(parent, snapshot)
+                if not changed_runs and not changed_paths:
+                    raise GoalFlowError("targeted reassessment requires a changed snapshot")
+                if record["coverage"] != {"run_ids": changed_runs, "paths": changed_paths}:
+                    raise GoalFlowError("targeted reassessment must exactly cover the snapshot delta")
+                assurance["counters"]["targeted_reassessments"] += 1
+            assurance["assessments"].append(assurance_bind(record, runtime))
+        elif args.assurance_action == "approval-record":
+            snapshot, snapshot_digest = current_snapshot(goal, runtime)
+            reverify_snapshot(goal, snapshot, snapshot_digest, runtime)
+            record = read_json(Path(args.record).resolve(strict=True))
+            expected_input_keys = {"schema_version", "record_type", "goal_id", "snapshot_sha256", "approver", "authority", "assurance_level", "decision", "statement", "separation_claim"}
+            if set(record) != expected_input_keys:
+                raise GoalFlowError("approval input fields are incomplete or attempt to control ordering")
+            stamp_record_order(record, goal, runtime, "approvals", lambda item: item["snapshot_sha256"])
+            validate_approval_record(record, goal["goal_id"])
+            if record["snapshot_sha256"] != snapshot_digest:
+                raise GoalFlowError("approval must bind the current Goal snapshot")
+            policy = assurance["policy"]["approval"]
+            actor = record["approver"]
+            if actor["type"] not in policy["approver_types"] or actor["role"] != policy["required_role"]:
+                raise GoalFlowError("approver type/role violates policy")
+            if policy["identity_requirement"] != "self_attested":
+                raise GoalFlowError("verified identity is unavailable without a trusted host provider")
+            if policy["require_separation_claim"] and not record["separation_claim"]["claimed_separate"]:
+                raise GoalFlowError("approval requires an explicit self-attested separation claim")
+            if record["decision"] == "approve" and assurance["policy"]["assessment"]["required"] and effective_assessment(goal, runtime, snapshot_digest) is None:
+                raise GoalFlowError("approval requires a currently accepted assessment of the same snapshot")
+            assurance["approvals"].append(assurance_bind(record, runtime))
+        else:
+            raise GoalFlowError("unsupported assurance action")
+        goal["revision"] += 1
+        runtime.commit_goal(state, goal, base_revision=base)
+    result = {"status": args.assurance_action, "goal_id": args.goal_id, "revision": args.expected_revision + 1}
+    if args.assurance_action == "snapshot-create":
+        result["snapshot_sha256"] = binding["sha256"]
+    if validation_passed is not None:
+        result["validation_passed"] = validation_passed
+    return result
 
 
 def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
@@ -802,9 +2206,17 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
     migration_id = require_id(plan["migration_id"], "migration_id")
     staging = root / f".codex-runtime.tmp-{migration_id}"
     if args.migrate_action == "stage":
-        if staging.exists() or (root / ".codex-runtime").exists():
-            raise GoalFlowError("migration staging or runtime target already exists")
+        for target in (staging, root / ".codex-runtime"):
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                secure_path_components(root, target, allow_missing=True)
+            else:
+                raise GoalFlowError("migration staging or runtime target already exists or is reparse-aliased")
         (staging / "migration" / "legacy").mkdir(parents=True)
+        (staging / "objects" / "sha256").mkdir(parents=True)
+        for directory in (staging, staging / "migration", staging / "migration" / "legacy", staging / "objects", staging / "objects" / "sha256"):
+            secure_path_components(root, directory, expect_directory=True)
         for entry in observed:
             source = contained_path(root, entry["path"], allow_missing=False)
             destination = staging / "migration" / "legacy" / entry["path"]
@@ -812,10 +2224,14 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
             data = source.read_bytes()
             atomic_write(destination, data, refuse_existing=True)
         atomic_json(staging / "migration" / "import-manifest.json", {"record_type": "goalflow_import_manifest", "migration_id": migration_id, "h1": digest, "sources": observed}, refuse_existing=True)
+        secure_path_components(root, staging / "state.json", allow_missing=True)
         atomic_json(staging / "state.json", empty_runtime(root, f"migrated-{migration_id}"), refuse_existing=True)
+        secure_path_components(root, staging / "state.json", expect_directory=False)
         fsync_dir(staging)
         return {"status": "staged", "h1": digest, "staging": staging.name, "next_action": "validate"}
     if args.migrate_action == "validate":
+        for path, is_directory in ((staging, True), (staging / "migration", True), (staging / "objects", True), (staging / "objects" / "sha256", True), (staging / "migration" / "import-manifest.json", False), (staging / "state.json", False)):
+            secure_path_components(root, path, expect_directory=is_directory)
         manifest = read_json(staging / "migration" / "import-manifest.json")
         candidate = read_json(staging / "state.json")
         validate_index(candidate, root)
@@ -825,6 +2241,8 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
     if args.migrate_action == "cutover":
         if args.confirm_sha != sha256_bytes(canonical_bytes(plan)):
             raise GoalFlowError("migration plan confirmation mismatch")
+        for path, is_directory in ((staging, True), (staging / "migration", True), (staging / "objects", True), (staging / "objects" / "sha256", True), (staging / "migration" / "import-manifest.json", False), (staging / "state.json", False)):
+            secure_path_components(root, path, expect_directory=is_directory)
         manifest = read_json(staging / "migration" / "import-manifest.json")
         if manifest.get("h1") != digest:
             raise GoalFlowError("drift_before_commit")
@@ -842,7 +2260,15 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
         state = read_json(staging / "state.json")
         state["migration"] = {"status": "active", "authority_binding": {"migration_id": migration_id, "plan_sha256": sha256_bytes(canonical_bytes(plan)), "paths": [{"path": plan["legacy_checkpoint"], "sha256": sha256_file(checkpoint)}] + [{"path": item["path"], "sha256": sha256_file(contained_path(root, item["path"], allow_missing=False))} for item in plan.get("routing", [])]}, "mutation_count_since_cutover": 0}
         atomic_json(staging / "state.json", state)
-        os.rename(staging, root / ".codex-runtime")
+        runtime_target = root / ".codex-runtime"
+        try:
+            os.lstat(runtime_target)
+        except FileNotFoundError:
+            secure_path_components(root, runtime_target, allow_missing=True)
+        else:
+            raise GoalFlowError("runtime target appeared or became reparse-aliased during migration")
+        os.rename(staging, runtime_target)
+        Runtime(root).validate_layout()
         fsync_dir(root)
         return {"status": "cutover", "h1": digest, "h2": h2, "authority": "goalflow"}
     if args.migrate_action == "rollback":
@@ -854,9 +2280,16 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
     raise GoalFlowError("unsupported migration action")
 
 
+def add_assurance_policy_arguments(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
+    group = parser.add_mutually_exclusive_group(required=required)
+    group.add_argument("--assurance-profile", choices=["paper-review-v1"], help="enable an explicit orthogonal assurance policy profile")
+    group.add_argument("--assurance-policy", help="path to a custom assurance policy JSON record")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="goalflow", description="Deterministic GoalFlow v1 runtime CLI")
+    parser = argparse.ArgumentParser(prog="goalflow", description="GoalFlow format v2 assurance runtime; legacy-v1 is explicit compatibility only")
     parser.add_argument("--project-root", default=".")
+    parser.add_argument("--compatibility-mode", choices=["legacy-v1"], help="explicitly permit legacy-v1 Goal reads/mutations for compatibility")
     parser.add_argument("--version", action="version", version=f"GoalFlow {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("inspect", "validate", "list-goals"):
@@ -866,9 +2299,13 @@ def build_parser() -> argparse.ArgumentParser:
     init_plan = init_sub.add_parser("plan"); init_plan.add_argument("--runtime-id", required=True)
     init_apply = init_sub.add_parser("apply"); init_apply.add_argument("--plan", required=True); init_apply.add_argument("--confirm-sha", required=True)
     goal = sub.add_parser("goal"); goal_sub = goal.add_subparsers(dest="goal_action", required=True)
-    create = goal_sub.add_parser("create"); create.add_argument("--goal-id", required=True); create.add_argument("--objective", required=True); create.add_argument("--expected-revision", type=int, required=True)
+    create = goal_sub.add_parser("create", help="create a format_version 2 assurance Goal; defaults safely to paper-review-v1"); create.add_argument("--goal-id", required=True); create.add_argument("--objective", required=True); create.add_argument("--expected-revision", type=int, required=True); add_assurance_policy_arguments(create)
+    legacy_create = goal_sub.add_parser("create-legacy", help="explicit compatibility entry point for legacy-v1 Goals")
+    legacy_create.add_argument("--goal-id", required=True); legacy_create.add_argument("--objective", required=True); legacy_create.add_argument("--compatibility-confirm", required=True, choices=["legacy-v1"]); legacy_create.add_argument("--expected-revision", type=int, required=True)
     for action in ("select", "archive"):
         item = goal_sub.add_parser(action); item.add_argument("--goal-id", required=True); item.add_argument("--expected-revision", type=int, required=True)
+    enable = goal_sub.add_parser("assurance-enable", help="migrate a nonterminal legacy Goal to snapshot assurance")
+    enable.add_argument("--goal-id", required=True); enable.add_argument("--expected-revision", type=int, required=True); add_assurance_policy_arguments(enable, required=True)
     stage = sub.add_parser("stage"); stage_sub = stage.add_subparsers(dest="stage_action", required=True)
     append = stage_sub.add_parser("append"); append.add_argument("--goal-id", required=True); append.add_argument("--stage-id", required=True); append.add_argument("--kind", required=True); append.add_argument("--supersedes"); append.add_argument("--expected-revision", type=int, required=True)
     activate = stage_sub.add_parser("activate"); activate.add_argument("--goal-id", required=True); activate.add_argument("--stage-id", required=True); activate.add_argument("--expected-revision", type=int, required=True)
@@ -893,9 +2330,20 @@ def build_parser() -> argparse.ArgumentParser:
         item = lock_sub.add_parser(action)
         for flag in ("goal-id", "stage-id", "run-id"): item.add_argument(f"--{flag}", required=True)
         item.add_argument("--expected-revision", type=int, required=True)
-    accept = sub.add_parser("accept"); accept_sub = accept.add_subparsers(dest="accept_action", required=True); record = accept_sub.add_parser("record")
+    accept = sub.add_parser("accept", help="legacy v1 Validator acceptance"); accept_sub = accept.add_subparsers(dest="accept_action", required=True); record = accept_sub.add_parser("record")
     for flag in ("goal-id", "validator-run-id", "subject-run-id", "verdict"): record.add_argument(f"--{flag}", required=True)
     record.add_argument("--expected-revision", type=int, required=True)
+    assurance = sub.add_parser("assurance", help="record deterministic validation, immutable snapshots, advisory assessment, and final approval")
+    assurance_sub = assurance.add_subparsers(dest="assurance_action", required=True)
+    validation_run = assurance_sub.add_parser("validation-run", help="execute one direct argv command without a shell and record bounded output/evidence hashes")
+    validation_run.add_argument("--goal-id", required=True); validation_run.add_argument("--run-id", required=True); validation_run.add_argument("--check-id", required=True); validation_run.add_argument("--command-file", required=True); validation_run.add_argument("--expected-revision", type=int, required=True)
+    validation_record = assurance_sub.add_parser("validation-record", help="record a self-attested check; does not satisfy the default required gate")
+    validation_record.add_argument("--goal-id", required=True); validation_record.add_argument("--run-id", required=True); validation_record.add_argument("--checks", required=True); validation_record.add_argument("--expected-revision", type=int, required=True)
+    snapshot_create = assurance_sub.add_parser("snapshot-create", help="derive complete latest delivery scope and content hash it")
+    snapshot_create.add_argument("--goal-id", required=True); snapshot_create.add_argument("--expected-revision", type=int, required=True)
+    for action in ("assessment-record", "approval-record"):
+        item = assurance_sub.add_parser(action, help="record a caller-produced structured record; no model is invoked")
+        item.add_argument("--goal-id", required=True); item.add_argument("--record", required=True); item.add_argument("--expected-revision", type=int, required=True)
     migrate = sub.add_parser("migrate"); mig_sub = migrate.add_subparsers(dest="migrate_action", required=True)
     classify = mig_sub.add_parser("classify"); classify.add_argument("--snapshot", required=True)
     attest = mig_sub.add_parser("attest-quiescence"); attest.add_argument("--plan", required=True); attest.add_argument("--snapshot", required=True); attest.add_argument("--inventory", required=True); attest.add_argument("--stopped-label", action="append", required=True)
@@ -913,6 +2361,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "run": return command_run(args)
     if args.command == "lock": return command_lock(args)
     if args.command == "accept": return command_accept(args)
+    if args.command == "assurance": return command_assurance(args)
     if args.command == "migrate": return command_migrate(args)
     raise GoalFlowError("unknown command")
 

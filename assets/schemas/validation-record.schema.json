@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/validation-record.schema.json",
+  "title": "GoalFlow Validation Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_type",
+    "goal_id",
+    "stage_id",
+    "run_id",
+    "manifest_sha256",
+    "result_sha256",
+    "sequence",
+    "supersedes_sha256",
+    "execution_method",
+    "assurance_level",
+    "checks"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "record_type": {
+      "const": "goalflow_validation"
+    },
+    "goal_id": {
+      "$ref": "#/$defs/id"
+    },
+    "stage_id": {
+      "$ref": "#/$defs/id"
+    },
+    "run_id": {
+      "$ref": "#/$defs/id"
+    },
+    "manifest_sha256": {
+      "$ref": "#/$defs/hash"
+    },
+    "result_sha256": {
+      "$ref": "#/$defs/hash"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "supersedes_sha256": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/hash"
+        }
+      ]
+    },
+    "execution_method": {
+      "enum": [
+        "tool_executed",
+        "self_attested"
+      ]
+    },
+    "assurance_level": {
+      "enum": [
+        "tool_executed_local",
+        "self_attested_unverified"
+      ]
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "status",
+          "exit_code",
+          "failure_reason",
+          "argv",
+          "executable",
+          "executable_sha256",
+          "stdout",
+          "stderr",
+          "evidence"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed"
+            ]
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "failure_reason": {
+            "enum": [
+              null,
+              "nonzero_exit",
+              "timeout",
+              "output_limit"
+            ]
+          },
+          "argv": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                }
+              }
+            ]
+          },
+          "executable": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executable_sha256": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/hash"
+              }
+            ]
+          },
+          "stdout": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/output"
+              }
+            ]
+          },
+          "stderr": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/output"
+              }
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/evidence"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)(?:\\.{1,2})(?:/|$))(?!.*:)(?!.*[\\u0000-\\u001f])(?!.*[. ](?:/|$))(?!.*(?:^|/)(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[Cc][Oo][Mm][0-9]+|[Ll][Pp][Tt][0-9]+)(?:\\.[^/]*)?(?:/|$))(?!.*\\/$).+$",
+      "$comment": "Persisted paths use POSIX '/' only. Secret/private-key refusal is a separate CLI scoped-path policy."
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777216
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "bytes",
+        "captured_sha256",
+        "captured_bytes",
+        "truncated"
+      ],
+      "properties": {
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "captured_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "captured_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "execution_method": {
+            "const": "tool_executed"
+          }
+        },
+        "required": [
+          "execution_method"
+        ]
+      },
+      "then": {
+        "properties": {
+          "assurance_level": {
+            "const": "tool_executed_local"
+          },
+          "checks": {
+            "items": {
+              "properties": {
+                "argv": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 64
+                },
+                "executable": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "executable_sha256": {
+                  "$ref": "#/$defs/hash"
+                },
+                "stdout": {
+                  "$ref": "#/$defs/output"
+                },
+                "stderr": {
+                  "$ref": "#/$defs/output"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_method": {
+            "const": "self_attested"
+          }
+        },
+        "required": [
+          "execution_method"
+        ]
+      },
+      "then": {
+        "properties": {
+          "assurance_level": {
+            "const": "self_attested_unverified"
+          },
+          "checks": {
+            "items": {
+              "properties": {
+                "status": {
+                  "const": "passed"
+                },
+                "exit_code": {
+                  "const": 0
+                },
+                "failure_reason": {
+                  "const": null
+                },
+                "argv": {
+                  "const": null
+                },
+                "executable": {
+                  "const": null
+                },
+                "executable_sha256": {
+                  "const": null
+                },
+                "stdout": {
+                  "const": null
+                },
+                "stderr": {
+                  "const": null
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

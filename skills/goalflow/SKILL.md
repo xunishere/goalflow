@@ -25,9 +25,11 @@ GoalFlow is an orchestration skill, not a scheduler. It keeps mutable workflow d
 
 ## Orchestrate one bounded Run
 
-Read [contract.md](references/contract.md), [runtime-layout.md](references/runtime-layout.md), and [roles.md](references/roles.md). Prepare one Run with one observable objective, a bounded manifest, exact inputs and outputs, authority, constraints, checks, and a leaf role. Use an available Codex native agent whose capability matches the profile; GoalFlow does not auto-install or dispatch custom agents.
+Read [contract.md](references/contract.md), [runtime-layout.md](references/runtime-layout.md), [roles.md](references/roles.md), and [assurance.md](references/assurance.md). Prepare one Run with one observable objective, a bounded manifest, exact inputs and outputs, authority, constraints, checks, and a leaf role. Use an available Codex native agent whose capability matches the profile; GoalFlow does not auto-install or dispatch custom agents.
 
-For a writer, acquire the repository writer slot with the same Goal/Stage/Run identity and exact sorted targets before starting. A leaf verifies its own packet and lock, performs Level 1 checks, and normally returns `needs_review`. A different validator Run performs Level 2 verification. Only `accept` may promote the subject Run.
+For a writer, acquire the repository writer slot with the same Goal/Stage/Run identity and exact sorted targets before starting. New Goals are always assurance format 2. Legacy Goals exist only through explicit compatibility/migration and retain the distinct Validator Run and `accept record` path.
+
+Do not use Executor status as the final-review trigger. After the subject Result exists, use `assurance validation-run` for required checks; manual `validation-record` is self-attested and does not satisfy the default gate. Create the complete policy-derived snapshot, then record advisory assessment and final human self-attestation against that exact snapshot. Do not invoke a model automatically. Latest same-category decisions supersede older ones. Rebuild and reassess after scoped drift; never carry approval forward. Treat every actor/separation label as `self_attested_unverified`, not authenticated identity.
 
 Never claim that a prepared Run is queued or scheduled. Never let a leaf re-delegate or modify the Goal graph. Never read secrets or broaden a manifest silently.
 

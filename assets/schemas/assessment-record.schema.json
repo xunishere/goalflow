@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/assessment-record.schema.json",
+  "title": "GoalFlow Advisory Assessment Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_type",
+    "goal_id",
+    "snapshot_sha256",
+    "sequence",
+    "supersedes_sha256",
+    "assessment_kind",
+    "assessor",
+    "authority",
+    "assurance_level",
+    "findings",
+    "coverage",
+    "limitations",
+    "verdict"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "record_type": {
+      "const": "goalflow_assessment"
+    },
+    "goal_id": {
+      "$ref": "#/$defs/id"
+    },
+    "snapshot_sha256": {
+      "$ref": "#/$defs/hash"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "supersedes_sha256": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/hash"
+        }
+      ]
+    },
+    "assessment_kind": {
+      "enum": [
+        "full",
+        "targeted"
+      ]
+    },
+    "assessor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "actor_id",
+        "identity_assertion"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "model",
+            "expert"
+          ]
+        },
+        "actor_id": {
+          "$ref": "#/$defs/id"
+        },
+        "identity_assertion": {
+          "const": "self_attested_unverified"
+        }
+      }
+    },
+    "authority": {
+      "const": "advisory"
+    },
+    "assurance_level": {
+      "const": "advisory_self_attested"
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "severity",
+          "summary",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "severity": {
+            "enum": [
+              "blocker",
+              "major",
+              "minor",
+              "info"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "status": {
+            "enum": [
+              "open",
+              "resolved",
+              "accepted_risk"
+            ]
+          }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_ids",
+        "paths"
+      ],
+      "properties": {
+        "run_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "paths": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/path"
+          }
+        }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2000
+      }
+    },
+    "verdict": {
+      "enum": [
+        "accept",
+        "revise",
+        "reject",
+        "blocked"
+      ]
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)(?:\\.{1,2})(?:/|$))(?!.*:)(?!.*[\\u0000-\\u001f])(?!.*[. ](?:/|$))(?!.*(?:^|/)(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[Cc][Oo][Mm][0-9]+|[Ll][Pp][Tt][0-9]+)(?:\\.[^/]*)?(?:/|$))(?!.*\\/$).+$",
+      "$comment": "Persisted paths use POSIX '/' only. Secret/private-key refusal is a separate CLI scoped-path policy."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "accept"
+          }
+        },
+        "required": [
+          "verdict"
+        ]
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "items": {
+              "not": {
+                "properties": {
+                  "severity": {
+                    "enum": [
+                      "blocker",
+                      "major"
+                    ]
+                  },
+                  "status": {
+                    "const": "open"
+                  }
+                },
+                "required": [
+                  "severity",
+                  "status"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

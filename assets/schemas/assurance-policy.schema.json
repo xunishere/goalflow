@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/assurance-policy.schema.json",
+  "title": "GoalFlow Assurance Policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_type",
+    "profile",
+    "validation",
+    "assessment",
+    "approval",
+    "coverage",
+    "budget"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "record_type": {
+      "const": "goalflow_assurance_policy"
+    },
+    "profile": {
+      "oneOf": [
+        {
+          "const": "paper-review-v1"
+        },
+        {
+          "type": "string",
+          "pattern": "^custom-sha256-[0-9a-f]{64}$"
+        }
+      ]
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "allow_self_attested"
+      ],
+      "properties": {
+        "required": {
+          "type": "boolean"
+        },
+        "allow_self_attested": {
+          "type": "boolean"
+        }
+      }
+    },
+    "assessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "assessor_types",
+        "limitations_required"
+      ],
+      "properties": {
+        "required": {
+          "type": "boolean"
+        },
+        "assessor_types": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "model",
+              "expert"
+            ]
+          }
+        },
+        "limitations_required": {
+          "type": "boolean"
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "approver_types",
+        "required_role",
+        "require_separation_claim",
+        "identity_requirement"
+      ],
+      "properties": {
+        "required": {
+          "type": "boolean"
+        },
+        "approver_types": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "const": "human"
+          }
+        },
+        "required_role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "require_separation_claim": {
+          "type": "boolean"
+        },
+        "identity_requirement": {
+          "enum": [
+            "self_attested",
+            "verified"
+          ]
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "include_declared_run_artifacts",
+        "include_claimed_artifacts"
+      ],
+      "properties": {
+        "include_declared_run_artifacts": {
+          "type": "boolean"
+        },
+        "include_claimed_artifacts": {
+          "type": "boolean"
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_full_assessments",
+        "max_targeted_reassessments"
+      ],
+      "properties": {
+        "max_full_assessments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "max_targeted_reassessments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "const": "paper-review-v1"
+          }
+        },
+        "required": [
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "validation": {
+            "const": {
+              "required": true,
+              "allow_self_attested": false
+            }
+          },
+          "assessment": {
+            "const": {
+              "required": true,
+              "assessor_types": [
+                "model",
+                "expert"
+              ],
+              "limitations_required": true
+            }
+          },
+          "approval": {
+            "const": {
+              "required": true,
+              "approver_types": [
+                "human"
+              ],
+              "required_role": "author",
+              "require_separation_claim": true,
+              "identity_requirement": "self_attested"
+            }
+          },
+          "coverage": {
+            "const": {
+              "include_declared_run_artifacts": true,
+              "include_claimed_artifacts": true
+            }
+          },
+          "budget": {
+            "const": {
+              "max_full_assessments": 2,
+              "max_targeted_reassessments": 4
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "assessment": {
+            "properties": {
+              "required": {
+                "const": true
+              }
+            },
+            "required": [
+              "required"
+            ]
+          }
+        },
+        "required": [
+          "assessment"
+        ]
+      },
+      "then": {
+        "properties": {
+          "budget": {
+            "properties": {
+              "max_full_assessments": {
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "budget": {
+            "properties": {
+              "max_targeted_reassessments": {
+                "minimum": 1
+              }
+            },
+            "required": [
+              "max_targeted_reassessments"
+            ]
+          }
+        },
+        "required": [
+          "budget"
+        ]
+      },
+      "then": {
+        "properties": {
+          "budget": {
+            "properties": {
+              "max_full_assessments": {
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

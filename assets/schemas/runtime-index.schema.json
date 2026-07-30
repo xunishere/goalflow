@@ -19,9 +19,10 @@
       }
     },
     "revision": {"type": "integer", "minimum": 0},
-    "selected_goal_id": {"type": ["string", "null"]},
+    "selected_goal_id": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
     "goals": {
       "type": "object",
+      "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
@@ -42,10 +43,10 @@
           "additionalProperties": false,
           "required": ["goal_id", "stage_id", "run_id", "targets", "targets_sha256"],
           "properties": {
-            "goal_id": {"type": "string"},
-            "stage_id": {"type": "string"},
-            "run_id": {"type": "string"},
-            "targets": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+            "goal_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+            "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+            "run_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+            "targets": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
             "targets_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
           }
         }
@@ -61,5 +62,8 @@
         "mutation_count_since_cutover": {"type": "integer", "minimum": 0}
       }
     }
+  },
+  "$defs": {
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)(?:\\.{1,2})(?:/|$))(?!.*:)(?!.*[\\u0000-\\u001f])(?!.*[. ](?:/|$))(?!.*(?:^|/)(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[Cc][Oo][Mm][0-9]+|[Ll][Pp][Tt][0-9]+)(?:\\.[^/]*)?(?:/|$))(?!.*\\/$).+$", "$comment": "Persisted paths use POSIX '/' only. Secret/private-key refusal is a separate CLI scoped-path policy."}
   }
 }

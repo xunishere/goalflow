@@ -60,7 +60,35 @@ python3 ~/plugins/goalflow/scripts/goalflow.py --project-root /path/to/project i
 
 All ordinary GoalFlow-owned mutable state remains beneath `/path/to/project/.codex-runtime`. Every mutation requires the current `--expected-revision` and fails closed on stale state, hash drift, identity mismatch, path escape, secrets, or lock anomalies.
 
-Use `inspect`, `validate`, `list-goals`, and `recover` for bounded reads. Lifecycle groups are `goal`, `stage`, `run`, `lock`, and `accept`; `--help` lists exact arguments. A writing Run must acquire the global repository writer slot with targets exactly equal to its manifest, then return Level 1 evidence. A different validator records Level 2 acceptance.
+Use `inspect`, `validate`, `list-goals`, and `recover` for bounded reads. Lifecycle groups are `goal`, `stage`, `run`, `lock`, legacy `accept`, and `assurance`; `--help` lists exact arguments. A writing Run must acquire the global repository writer slot with targets exactly equal to its manifest.
+
+## Snapshot assurance review
+
+`goal create` always creates an explicit `format_version: 2` assurance Goal and safely defaults to the immutable built-in `paper-review-v1` policy. That profile name is accepted only for its exact built-in content. Custom policy files are normalized to a content-addressed `custom-sha256-…` profile. The only way to create an old-format Goal is the visibly separate compatibility entry point `goal create-legacy --compatibility-confirm legacy-v1`. Reading or mutating one otherwise requires global `--compatibility-mode legacy-v1`; `goal assurance-enable` and legacy `accept` are explicit compatibility entry points themselves. A nonterminal legacy Goal can migrate with `assurance-enable`, while legacy `accept record` is forbidden for v2 Goals.
+
+```bash
+python3 scripts/goalflow.py --project-root /path/to/project goal create \
+  --goal-id paper --objective "Submit paper" --expected-revision 0
+python3 scripts/goalflow.py --project-root /path/to/project goal assurance-enable \
+  --goal-id existing --assurance-profile paper-review-v1 --expected-revision <revision>
+```
+
+The policy separately controls required validation, whether self-attested validation is allowed, assessment types/limitations, final human self-attestation, included artifacts, and independent full/targeted budgets. Contradictory policy definitions fail closed. `paper-review-v1` requires GoalFlow-executed validation; a caller-written `"passed"` record is marked `self_attested_unverified` and does not satisfy that gate.
+
+`validation-run` executes one bounded direct argv command with `shell=False`, a timeout, output hashing/truncation limits, an executable hash, exit code, and exact path/size/hash evidence. It records execution but is not an OS sandbox, so the trusted user must choose a non-mutating validator. The command file is `{"argv":["python","-m","pytest"],"evidence":["paper.md"]}`. Shell executables are refused. GoalFlow invokes no assessment model.
+
+```bash
+python3 scripts/goalflow.py --project-root /path/to/project assurance validation-run --goal-id paper --run-id draft --check-id tests --command-file validation-command.json --expected-revision <revision>
+python3 scripts/goalflow.py --project-root /path/to/project assurance snapshot-create --goal-id paper --expected-revision <revision>
+python3 scripts/goalflow.py --project-root /path/to/project assurance assessment-record --goal-id paper --record assessment.json --expected-revision <revision>
+python3 scripts/goalflow.py --project-root /path/to/project assurance approval-record --goal-id paper --record approval.json --expected-revision <revision>
+```
+
+Snapshots bind selected Run/Manifest/Result digests plus manifest inputs, current deliverables, policy-selected Run artifacts, and claimed Result artifacts. Regenerated Runs and files are compared exactly during reverify. Git state is deliberately absent: it is neither claimed nor used as a gate; only the explicit scoped files are authoritative. Every validation/assessment/approval record has monotonic sequence and category-local `supersedes_sha256`; the latest same-snapshot/category decision wins, so a later reject/revise/revoke invalidates an older positive decision.
+
+Assessment is always advisory. Final human approval is explicitly `final_human_self_attestation`; actor labels and separation claims are `self_attested_unverified`, not identity proof. A policy requesting verified identity fails closed because this CLI has no trusted identity provider. See [the assurance profile and checklist](skills/goalflow/references/assurance.md).
+
+Scoped reads reject links/reparse points, Windows ADS/device/tail-dot aliases, and case aliases; they enforce per-file/total limits and hash through one handle with before/after identity/size/mtime checks. This detects ordinary drift and many races but cannot defend against a malicious process with local write access that can replace bytes concurrently at the filesystem/kernel boundary.
 
 ## Migration safety
 
@@ -70,6 +98,6 @@ Migration is caller-bounded, copy-only, and tombstone-first. It never scans for 
 
 ## Runtime model
 
-`.codex-runtime/state.json` is the sole checkpoint. Goal records are canonical, content-addressed immutable objects; each mutation publishes objects first and atomically replaces the checkpoint last. The mutation mutex and repository writer slot have no lease and are never stolen based on age. Recovery follows references only and reports one next action.
+`.codex-runtime/state.json` is the sole checkpoint. Goal, snapshot, validation, assessment, and approval records are canonical, content-addressed immutable objects; each mutation publishes objects first and atomically replaces the checkpoint last. The mutation mutex and repository writer slot have no lease and are never stolen based on age. Recovery follows references only and reports one next action.
 
 See the Skill references for the full contract, runtime layout, capability profiles, and migration boundary.

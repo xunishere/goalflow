@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/run.schema.json",
+  "title": "GoalFlow Run",
+  "$comment": "CLI graph validation additionally requires refs to match their digest, retry/verifies targets to be distinct existing Runs, and accepted validator fields to identify an existing Run.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "record_type", "goal_id", "stage_id", "run_id", "objective", "profile", "actor_id", "leaf_only", "writer", "status", "revision", "manifest_ref", "manifest_sha256", "result_ref", "result_sha256", "retry_of", "verifies_run_id"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "record_type": {"const": "goalflow_run"},
+    "goal_id": {"$ref": "#/$defs/id"},
+    "stage_id": {"$ref": "#/$defs/id"},
+    "run_id": {"$ref": "#/$defs/id"},
+    "objective": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "profile": {"enum": ["Explorer", "Planner", "Executor", "Reviewer", "Validator"]},
+    "actor_id": {"$ref": "#/$defs/id"},
+    "leaf_only": {"const": true},
+    "writer": {"type": "boolean"},
+    "status": {"enum": ["prepared", "running", "awaiting_validation", "succeeded", "partial", "blocked", "failed", "cancelled", "stale"]},
+    "revision": {"type": "integer", "minimum": 0},
+    "manifest_ref": {"$ref": "#/$defs/object_ref"},
+    "manifest_sha256": {"$ref": "#/$defs/hash"},
+    "result_ref": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/object_ref"}]},
+    "result_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/hash"}]},
+    "retry_of": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/id"}]},
+    "verifies_run_id": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/id"}]},
+    "accepted_by_validator_run_id": {"$ref": "#/$defs/id"},
+    "accepted_verdict": {"const": "accept"}
+  },
+  "allOf": [
+    {
+      "oneOf": [
+        {"properties": {"result_ref": {"type": "null"}, "result_sha256": {"type": "null"}}},
+        {"properties": {"result_ref": {"$ref": "#/$defs/object_ref"}, "result_sha256": {"$ref": "#/$defs/hash"}}}
+      ]
+    },
+    {"dependentRequired": {"accepted_by_validator_run_id": ["accepted_verdict"], "accepted_verdict": ["accepted_by_validator_run_id"]}}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "object_ref": {"type": "string", "maxLength": 92, "pattern": "^objects/sha256/[0-9a-f]{64}\\.json$"}
+  }
+}

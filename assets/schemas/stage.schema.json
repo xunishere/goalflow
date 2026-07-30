@@ -8,12 +8,12 @@
   "properties": {
     "schema_version": {"const": 1},
     "record_type": {"const": "goalflow_stage"},
-    "goal_id": {"type": "string"},
+    "goal_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
     "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
     "kind": {"enum": ["review", "planning", "implementation", "validation", "completed"]},
     "status": {"enum": ["pending", "active", "awaiting_validation", "succeeded", "blocked", "failed", "cancelled"]},
     "revision": {"type": "integer", "minimum": 0},
-    "supersedes_stage_id": {"type": ["string", "null"]},
-    "run_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+    "supersedes_stage_id": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "run_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"}}
   }
 }

@@ -2,38 +2,43 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://goalflow.local/schemas/run-result.schema.json",
   "title": "GoalFlow Run Result",
+  "$comment": "The CLI additionally enforces canonical JSON size <= 16384 bytes and aggregate summary text <= 1200 characters. JSON Schema cannot express those byte/cross-array totals; maxLength 1200 is only the per-item implementable bound.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "record_type", "goal_id", "stage_id", "run_id", "status", "summary", "findings", "artifacts", "blockers", "checks", "next_step"],
+  "dependentRequired": {"verifies_run_id": ["verdict"], "verdict": ["verifies_run_id"]},
   "properties": {
     "schema_version": {"const": 1},
     "record_type": {"const": "goalflow_run_result"},
-    "goal_id": {"type": "string"},
-    "stage_id": {"type": "string"},
-    "run_id": {"type": "string"},
+    "goal_id": {"$ref": "#/$defs/id"},
+    "stage_id": {"$ref": "#/$defs/id"},
+    "run_id": {"$ref": "#/$defs/id"},
     "status": {"enum": ["succeeded", "needs_review", "partial", "blocked", "failed"]},
-    "verifies_run_id": {"type": "string"},
+    "verifies_run_id": {"$ref": "#/$defs/id"},
     "verdict": {"enum": ["accept", "revise", "reject", "blocked"]},
-    "actor_id": {"type": "string"},
+    "actor_id": {"$ref": "#/$defs/id"},
     "summary": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 1200}},
-    "findings": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
-    "artifacts": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
-    "blockers": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "findings": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 4096}},
+    "artifacts": {"type": "array", "maxItems": 5, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "blockers": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 4096}},
     "checks": {
-      "type": "array",
+      "type": "array", "maxItems": 100,
       "items": {
-        "type": "object",
-        "additionalProperties": false,
+        "type": "object", "additionalProperties": false,
         "required": ["id", "status", "exit_code", "evidence_ref"],
         "properties": {
-          "id": {"type": "string"},
+          "id": {"$ref": "#/$defs/id"},
           "status": {"enum": ["passed", "failed", "blocked"]},
           "exit_code": {"type": ["integer", "null"]},
-          "evidence_ref": {"type": "string"}
+          "evidence_ref": {"type": "string", "minLength": 1, "maxLength": 4096}
         }
       }
     },
-    "changed_file_inventory": {"type": "string"},
-    "next_step": {"type": "string"}
+    "changed_file_inventory": {"$ref": "#/$defs/path"},
+    "next_step": {"type": "string", "maxLength": 2000}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)(?:\\.{1,2})(?:/|$))(?!.*:)(?!.*[\\u0000-\\u001f])(?!.*[. ](?:/|$))(?!.*(?:^|/)(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[Cc][Oo][Mm][0-9]+|[Ll][Pp][Tt][0-9]+)(?:\\.[^/]*)?(?:/|$))(?!.*\\/$).+$", "$comment": "Persisted paths use POSIX '/' only. Secret/private-key refusal is a separate CLI scoped-path policy."}
   }
 }

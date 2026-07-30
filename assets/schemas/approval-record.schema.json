@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goalflow.local/schemas/approval-record.schema.json",
+  "title": "GoalFlow Final Human Self-Attestation",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "record_type", "goal_id", "snapshot_sha256", "sequence", "supersedes_sha256", "approver", "authority", "assurance_level", "decision", "statement", "separation_claim"],
+  "properties": {
+    "schema_version": {"const": 1}, "record_type": {"const": "goalflow_approval"},
+    "goal_id": {"$ref": "#/$defs/id"}, "snapshot_sha256": {"$ref": "#/$defs/hash"},
+    "sequence": {"type": "integer", "minimum": 1}, "supersedes_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/hash"}]},
+    "approver": {"type": "object", "additionalProperties": false, "required": ["type", "actor_id", "role", "identity_assertion"], "properties": {"type": {"const": "human"}, "actor_id": {"$ref": "#/$defs/id"}, "role": {"type": "string", "minLength": 1, "maxLength": 128}, "identity_assertion": {"const": "self_attested_unverified"}}},
+    "authority": {"const": "final"}, "assurance_level": {"const": "final_human_self_attestation"},
+    "decision": {"enum": ["approve", "reject", "revoke"]}, "statement": {"type": "string", "minLength": 1, "maxLength": 4000},
+    "separation_claim": {"type": "object", "additionalProperties": false, "required": ["claimed_separate", "assurance_level"], "properties": {"claimed_separate": {"type": "boolean"}, "assurance_level": {"const": "self_attested_unverified"}}}
+  },
+  "$defs": {"id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"}, "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+}

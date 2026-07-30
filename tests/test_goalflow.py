@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import copy
+import errno
 import importlib.util
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -17,16 +23,95 @@ gf = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gf)
 
 
+def schema_accepts(schema: dict, instance: object) -> bool:
+    """Small standard-library Draft 2020-12 evaluator for the parity fixture keywords used here."""
+    root = schema
+
+    def resolve(reference: str) -> dict:
+        if not reference.startswith("#/"):
+            raise AssertionError(f"fixture evaluator only supports local refs: {reference}")
+        node = root
+        for part in reference[2:].split("/"):
+            node = node[part.replace("~1", "/").replace("~0", "~")]
+        return node
+
+    def valid(node: dict, value: object) -> bool:
+        if "$ref" in node and not valid(resolve(node["$ref"]), value):
+            return False
+        if "const" in node and value != node["const"]:
+            return False
+        if "enum" in node and value not in node["enum"]:
+            return False
+        expected_type = node.get("type")
+        if expected_type is not None:
+            names = expected_type if isinstance(expected_type, list) else [expected_type]
+            matches = {
+                "object": lambda: isinstance(value, dict),
+                "array": lambda: isinstance(value, list),
+                "string": lambda: isinstance(value, str),
+                "integer": lambda: isinstance(value, int) and not isinstance(value, bool),
+                "boolean": lambda: isinstance(value, bool),
+                "null": lambda: value is None,
+            }
+            if not any(matches[name]() for name in names):
+                return False
+        if "allOf" in node and not all(valid(item, value) for item in node["allOf"]):
+            return False
+        if "anyOf" in node and not any(valid(item, value) for item in node["anyOf"]):
+            return False
+        if "oneOf" in node and sum(valid(item, value) for item in node["oneOf"]) != 1:
+            return False
+        if "not" in node and valid(node["not"], value):
+            return False
+        if isinstance(value, dict):
+            required = node.get("required", [])
+            if any(key not in value for key in required):
+                return False
+            for trigger, dependencies in node.get("dependentRequired", {}).items():
+                if trigger in value and any(key not in value for key in dependencies):
+                    return False
+            properties = node.get("properties", {})
+            if node.get("additionalProperties") is False and any(key not in properties for key in value):
+                return False
+            if any(key in value and not valid(child, value[key]) for key, child in properties.items()):
+                return False
+            if "propertyNames" in node and any(not valid(node["propertyNames"], key) for key in value):
+                return False
+        if isinstance(value, list):
+            if len(value) < node.get("minItems", 0) or len(value) > node.get("maxItems", len(value)):
+                return False
+            if node.get("uniqueItems") and len({json.dumps(item, sort_keys=True) for item in value}) != len(value):
+                return False
+            if "items" in node and any(not valid(node["items"], item) for item in value):
+                return False
+        if isinstance(value, str):
+            if len(value) < node.get("minLength", 0) or len(value) > node.get("maxLength", len(value)):
+                return False
+            if "pattern" in node and re.search(node["pattern"], value) is None:
+                return False
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < node.get("minimum", value) or value > node.get("maximum", value):
+                return False
+        return True
+
+    return valid(schema, instance)
+
+
 class GoalFlowContractTests(unittest.TestCase):
     def run_cli(self, root: Path, *args: str, expected: int = 0) -> dict:
+        legacy_roots = getattr(self, "_legacy_roots", set())
+        compatibility = ["--compatibility-mode", "legacy-v1"] if str(root.resolve()) in legacy_roots else []
         process = subprocess.run(
-            [sys.executable, str(CLI), "--project-root", str(root), *args],
+            [sys.executable, str(CLI), "--project-root", str(root), *compatibility, *args],
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
         )
         self.assertEqual(process.returncode, expected, process.stderr)
+        if process.returncode == 0 and len(args) >= 2 and args[:2] == ("goal", "create-legacy"):
+            legacy_roots.add(str(root.resolve()))
+            self._legacy_roots = legacy_roots
         return json.loads(process.stdout) if process.stdout else {"stderr": process.stderr}
 
     def initialize(self, root: Path) -> None:
@@ -43,16 +128,21 @@ class GoalFlowContractTests(unittest.TestCase):
         self.assertNotIn("mcpServers", manifest)
         self.assertNotIn("apps", manifest)
         schemas = sorted((PLUGIN / "assets" / "schemas").glob("*.schema.json"))
-        self.assertEqual(len(schemas), 5)
+        self.assertEqual(len(schemas), 11)
         for path in schemas:
             payload = json.loads(path.read_text())
             self.assertEqual(payload["$schema"], "https://json-schema.org/draft/2020-12/schema")
 
-    def test_path_containment_and_secret_refusal(self):
+    def test_path_structure_and_scoped_security_policy_are_separate(self):
         self.assertEqual(gf.safe_relative("docs/output.md"), "docs/output.md")
-        for bad in ("../escape", "/absolute", ".env", "data/tokens/key"):
-            with self.subTest(path=bad), self.assertRaises(gf.GoalFlowError):
+        self.assertEqual(gf.safe_relative("secret/x"), "secret/x")
+        for bad in ("../escape", "/absolute", "a\\b", "CON.txt", "file:stream", "tail. "):
+            with self.subTest(layer="structure", path=bad), self.assertRaises(gf.GoalFlowError):
                 gf.safe_relative(bad)
+        for bad in (".env", "secret/x", "data/tokens/key", "credentials.json", "keys/private_key.pem", "id_rsa"):
+            with self.subTest(layer="policy", path=bad), self.assertRaises(gf.GoalFlowError):
+                gf.enforce_scoped_path_policy(bad)
+        self.assertEqual(gf.normalize_cli_relative("a\\b"), "a/b")
 
     def test_manifest_bounds_and_order(self):
         manifest = {
@@ -74,7 +164,7 @@ class GoalFlowContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.initialize(root)
-            self.run_cli(root, "goal", "create", "--goal-id", "g1", "--objective", "bounded", "--expected-revision", "0")
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "g1", "--objective", "bounded", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
             failed = self.run_cli(root, "goal", "select", "--goal-id", "g1", "--expected-revision", "0", expected=2)
             self.assertIn("stale revision", failed["stderr"])
             self.run_cli(root, "goal", "select", "--goal-id", "g1", "--expected-revision", "1")
@@ -91,7 +181,7 @@ class GoalFlowContractTests(unittest.TestCase):
             root = Path(directory)
             (root / "input.txt").write_text("input", encoding="utf-8")
             self.initialize(root)
-            self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "write", "--expected-revision", "0")
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "g", "--objective", "write", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
             self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "impl", "--kind", "implementation", "--expected-revision", "1")
             self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "impl", "--expected-revision", "2")
             manifest = {
@@ -99,13 +189,14 @@ class GoalFlowContractTests(unittest.TestCase):
                 "project_root_identity": gf.project_identity(root), "artifact_root": ".codex-runtime/artifacts/g/impl/exec",
                 "limits": {"max_files": 1, "max_total_bytes": 10},
                 "inputs": [{"path": "input.txt", "sha256": gf.sha256_file(root / "input.txt"), "bytes": 5, "reason": "fixture"}],
-                "outputs": [{"path": "output.txt", "kind": "project_deliverable"}], "forbidden": ["secrets"], "context_exception": None,
+                "outputs": [{"path": "build/output.txt", "kind": "project_deliverable"}], "forbidden": ["secrets"], "context_exception": None,
             }
             manifest_path = root / "manifest.json"; manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--objective", "write output", "--profile", "Executor", "--actor-id", "actor-a", "--manifest", str(manifest_path), "--writer", "--expected-revision", "3")
             mismatch = self.run_cli(root, "lock", "acquire", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--target", "other.txt", "--expected-revision", "4", expected=2)
             self.assertIn("exactly match", mismatch["stderr"])
-            self.run_cli(root, "lock", "acquire", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--target", "output.txt", "--expected-revision", "4")
+            self.run_cli(root, "lock", "acquire", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--target", "build\\output.txt", "--expected-revision", "4")
+            self.assertEqual(self.run_cli(root, "inspect")["writer_slot"]["targets"], ["build/output.txt"])
             self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--expected-revision", "5")
             result = {"schema_version": 1, "record_type": "goalflow_run_result", "goal_id": "g", "stage_id": "impl", "run_id": "exec", "status": "needs_review", "summary": ["done"], "findings": [], "artifacts": [], "blockers": [], "checks": [{"id": "unit", "status": "passed", "exit_code": 0, "evidence_ref": "log"}], "next_step": "validate"}
             result_path = root / "result.json"; result_path.write_text(json.dumps(result), encoding="utf-8")
@@ -143,7 +234,7 @@ class GoalFlowContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.initialize(root)
-            self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "bounded", "--expected-revision", "0")
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "g", "--objective", "bounded", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
             self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "review", "--kind", "review", "--expected-revision", "1")
             self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "review", "--expected-revision", "2")
             manifest = self.empty_manifest(root, "g", "review", "bad-profile")
@@ -155,7 +246,7 @@ class GoalFlowContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.initialize(root)
-            self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "bounded", "--expected-revision", "0")
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "g", "--objective", "bounded", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
             self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "validation", "--kind", "validation", "--expected-revision", "1")
             self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "validation", "--expected-revision", "2")
             failed = self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "validation", "--status", "succeeded", "--expected-revision", "3", expected=2)
@@ -167,7 +258,7 @@ class GoalFlowContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.initialize(root)
-            self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "bounded", "--expected-revision", "0")
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "g", "--objective", "bounded", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
             self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "validation", "--kind", "validation", "--expected-revision", "1")
             self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "validation", "--expected-revision", "2")
             subject_manifest = self.empty_manifest(root, "g", "validation", "subject")
@@ -185,6 +276,552 @@ class GoalFlowContractTests(unittest.TestCase):
             self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "completed", "--kind", "completed", "--expected-revision", "11")
             self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "completed", "--expected-revision", "12")
             self.assertEqual(self.run_cli(root, "recover", "--goal-id", "g")["goal_status"], "completed")
+
+    def prepare_assured_delivery(self, root: Path, *, record_validation: bool = True, create_snapshot: bool = True, include_input: bool = False, claimed_artifact: bool = False) -> tuple[str, int]:
+        self.initialize(root)
+        self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "assured output", "--expected-revision", "0")
+        self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "impl", "--kind", "implementation", "--expected-revision", "1")
+        self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "impl", "--expected-revision", "2")
+        inputs = []
+        if include_input:
+            (root / "source.txt").write_text("source\n", encoding="utf-8")
+            inputs = [{"path": "source.txt", "sha256": gf.sha256_file(root / "source.txt"), "bytes": (root / "source.txt").stat().st_size, "reason": "source"}]
+        manifest = {
+            "schema_version": 1, "record_type": "goalflow_run_manifest", "goal_id": "g", "stage_id": "impl", "run_id": "delivery",
+            "project_root_identity": gf.project_identity(root), "artifact_root": ".codex-runtime/artifacts/g/impl/delivery",
+            "limits": {"max_files": 3, "max_total_bytes": 1024}, "inputs": inputs,
+            "outputs": [{"path": "paper.md", "kind": "project_deliverable"}], "forbidden": ["secrets"], "context_exception": None,
+        }
+        manifest_path = root / "delivery-manifest.json"; manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "delivery", "--objective", "write paper", "--profile", "Executor", "--actor-id", "author-session", "--manifest", str(manifest_path), "--expected-revision", "3")
+        self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "impl", "--run-id", "delivery", "--expected-revision", "4")
+        (root / "paper.md").write_text("reviewed content\n", encoding="utf-8")
+        artifacts = []
+        if claimed_artifact:
+            (root / "claim.txt").write_text("claimed\n", encoding="utf-8")
+            artifacts = ["claim.txt"]
+        result = {"schema_version": 1, "record_type": "goalflow_run_result", "goal_id": "g", "stage_id": "impl", "run_id": "delivery", "status": "succeeded", "summary": ["paper written"], "findings": [], "artifacts": artifacts, "blockers": [], "checks": [], "next_step": "validate"}
+        result_path = root / "delivery-result.json"; result_path.write_text(json.dumps(result), encoding="utf-8")
+        self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "impl", "--run-id", "delivery", "--result", str(result_path), "--expected-revision", "5")
+        if not record_validation:
+            return "", 6
+        evidence_paths = sorted(["paper.md"] + (["source.txt"] if include_input else []) + (["claim.txt"] if claimed_artifact else []))
+        command_path = root / "validation-command.json"
+        command_path.write_text(json.dumps({"argv": [sys.executable, "-c", "from pathlib import Path; assert Path('paper.md').read_text(encoding='utf-8')"], "evidence": evidence_paths}), encoding="utf-8")
+        validation = self.run_cli(root, "assurance", "validation-run", "--goal-id", "g", "--run-id", "delivery", "--check-id", "compile", "--command-file", str(command_path), "--expected-revision", "6")
+        self.assertTrue(validation["validation_passed"])
+        self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "impl", "--status", "succeeded", "--expected-revision", "7")
+        if not create_snapshot:
+            return "", 8
+        snapshot = self.run_cli(root, "assurance", "snapshot-create", "--goal-id", "g", "--expected-revision", "8")
+        return snapshot["snapshot_sha256"], 9
+
+    def assessment_record(self, root: Path, snapshot: str, *, actor: str = "model-session", kind: str = "full", verdict: str = "accept", findings: list | None = None) -> Path:
+        runtime = gf.Runtime(root); goal = runtime.goal(runtime.load(), "g")
+        binding = next(item for item in goal["assurance"]["snapshots"] if item["sha256"] == snapshot)
+        snapshot_record = runtime.bound_object(binding["ref"], binding["sha256"])
+        coverage = {"run_ids": sorted(item["run_id"] for item in snapshot_record["runs"]), "paths": sorted(item["path"] for item in snapshot_record["files"])}
+        record = {
+            "schema_version": 1, "record_type": "goalflow_assessment", "goal_id": "g", "snapshot_sha256": snapshot,
+            "assessment_kind": kind, "assessor": {"type": "model", "actor_id": actor, "identity_assertion": "self_attested_unverified"},
+            "authority": "advisory", "assurance_level": "advisory_self_attested", "findings": findings or [], "coverage": coverage,
+            "limitations": ["identity is not host-authenticated"], "verdict": verdict,
+        }
+        path = root / f"assessment-{actor}-{kind}.json"; path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def approval_record(self, root: Path, snapshot: str, **updates) -> Path:
+        record = {
+            "schema_version": 1, "record_type": "goalflow_approval", "goal_id": "g", "snapshot_sha256": snapshot,
+            "approver": {"type": "human", "actor_id": "author-assertion", "role": "author", "identity_assertion": "self_attested_unverified"},
+            "authority": "final", "assurance_level": "final_human_self_attestation", "decision": "approve", "statement": "I self-attest approval of this exact snapshot.",
+            "separation_claim": {"claimed_separate": True, "assurance_level": "self_attested_unverified"},
+        }
+        record.update(updates)
+        path = root / "approval.json"; path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def test_assurance_happy_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshot, revision = self.prepare_assured_delivery(root)
+            assessment = self.assessment_record(root, snapshot)
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(assessment), "--expected-revision", str(revision))
+            approval = self.approval_record(root, snapshot)
+            self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 1))
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "done", "--kind", "completed", "--expected-revision", str(revision + 2))
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "done", "--expected-revision", str(revision + 3))
+            self.assertEqual(self.run_cli(root, "recover", "--goal-id", "g")["goal_status"], "completed")
+
+    def test_assurance_rejects_empty_dummy_and_premature_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.initialize(root)
+            self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "bounded", "--assurance-profile", "paper-review-v1", "--expected-revision", "0")
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "impl", "--kind", "implementation", "--expected-revision", "1")
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "impl", "--expected-revision", "2")
+            manifest = self.empty_manifest(root, "g", "impl", "dummy")
+            failed = self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "dummy", "--objective", "dummy", "--profile", "Executor", "--actor-id", "a", "--manifest", str(manifest), "--expected-revision", "3", expected=2)
+            self.assertIn("non-empty manifest scope", failed["stderr"])
+            manifest_payload = json.loads(manifest.read_text(encoding="utf-8")); manifest_payload["outputs"] = [{"path": "paper.md", "kind": "project_deliverable"}]
+            manifest.write_text(json.dumps(manifest_payload), encoding="utf-8")
+            self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "dummy", "--objective", "real scope", "--profile", "Executor", "--actor-id", "a", "--manifest", str(manifest), "--expected-revision", "3")
+            checks = root / "premature-checks.json"; checks.write_text(json.dumps({"checks": []}), encoding="utf-8")
+            failed = self.run_cli(root, "assurance", "validation-record", "--goal-id", "g", "--run-id", "dummy", "--checks", str(checks), "--expected-revision", "4", expected=2)
+            self.assertIn("ready Run Result", failed["stderr"])
+
+    def test_assurance_rejects_missing_or_false_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, revision = self.prepare_assured_delivery(root, record_validation=False)
+            empty = root / "empty-checks.json"; empty.write_text(json.dumps({"checks": []}), encoding="utf-8")
+            failed = self.run_cli(root, "assurance", "validation-record", "--goal-id", "g", "--run-id", "delivery", "--checks", str(empty), "--expected-revision", str(revision), expected=2)
+            self.assertIn("non-empty checks", failed["stderr"])
+            false_evidence = {"checks": [{"id": "compile", "status": "passed", "exit_code": 0, "evidence": [{"path": "paper.md", "sha256": "0" * 64, "bytes": (root / "paper.md").stat().st_size}]}]}
+            false_path = root / "false-checks.json"; false_path.write_text(json.dumps(false_evidence), encoding="utf-8")
+            failed = self.run_cli(root, "assurance", "validation-record", "--goal-id", "g", "--run-id", "delivery", "--checks", str(false_path), "--expected-revision", str(revision), expected=2)
+            self.assertIn("does not match", failed["stderr"])
+
+    def test_assessment_before_snapshot_and_model_approval_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, revision = self.prepare_assured_delivery(root, create_snapshot=False)
+            early = root / "early-assessment.json"
+            early.write_text(json.dumps({"schema_version": 1, "record_type": "goalflow_assessment", "goal_id": "g", "snapshot_sha256": "0" * 64, "assessment_kind": "full", "assessor": {"type": "model", "actor_id": "model-session", "identity_assertion": "self_attested_unverified"}, "authority": "advisory", "assurance_level": "advisory_self_attested", "findings": [], "coverage": {"run_ids": ["delivery"], "paths": ["paper.md"]}, "limitations": ["unverified"], "verdict": "accept"}), encoding="utf-8")
+            failed = self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(early), "--expected-revision", str(revision), expected=2)
+            self.assertIn("explicit Goal snapshot", failed["stderr"])
+            snapshot_result = self.run_cli(root, "assurance", "snapshot-create", "--goal-id", "g", "--expected-revision", str(revision))
+            snapshot = snapshot_result["snapshot_sha256"]
+            assessment = self.assessment_record(root, snapshot)
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(assessment), "--expected-revision", str(revision + 1))
+            approval = self.approval_record(root, snapshot, approver={"type": "model", "actor_id": "other-model", "role": "author", "identity_assertion": "self_attested_unverified"})
+            failed = self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 2), expected=2)
+            self.assertIn("human approver self-attestation", failed["stderr"])
+
+    def test_snapshot_change_invalidates_old_assessment_and_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshot, revision = self.prepare_assured_delivery(root)
+            assessment = self.assessment_record(root, snapshot)
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(assessment), "--expected-revision", str(revision))
+            approval = self.approval_record(root, snapshot)
+            self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 1))
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "done", "--kind", "completed", "--expected-revision", str(revision + 2))
+            (root / "paper.md").write_text("changed after approval\n", encoding="utf-8")
+            failed = self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "done", "--expected-revision", str(revision + 3), expected=2)
+            self.assertIn("snapshot files changed", failed["stderr"])
+
+    def test_nested_content_addressed_object_tamper_is_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.prepare_assured_delivery(root)
+            runtime = gf.Runtime(root); state = runtime.load(); goal = runtime.goal(state, "g")
+            manifest_path = runtime.runtime / goal["runs"]["delivery"]["manifest_ref"]
+            manifest_path.write_text("{}\n", encoding="utf-8")
+            failed = self.run_cli(root, "validate", expected=2)
+            self.assertIn("bound object hash mismatch", failed["stderr"])
+
+    def test_targeted_reassessment_exact_delta_and_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshot, revision = self.prepare_assured_delivery(root)
+            full = self.assessment_record(root, snapshot)
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(full), "--expected-revision", str(revision))
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "revision", "--kind", "implementation", "--supersedes", "impl", "--expected-revision", str(revision + 1))
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "revision", "--expected-revision", str(revision + 2))
+            manifest = {
+                "schema_version": 1, "record_type": "goalflow_run_manifest", "goal_id": "g", "stage_id": "revision", "run_id": "delivery2",
+                "project_root_identity": gf.project_identity(root), "artifact_root": ".codex-runtime/artifacts/g/revision/delivery2",
+                "limits": {"max_files": 1, "max_total_bytes": 1}, "inputs": [],
+                "outputs": [{"path": "paper.md", "kind": "project_deliverable"}], "forbidden": ["secrets"], "context_exception": None,
+            }
+            manifest_path = root / "delivery2-manifest.json"; manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "revision", "--run-id", "delivery2", "--objective", "revise", "--profile", "Executor", "--actor-id", "author-session", "--manifest", str(manifest_path), "--retry-of", "delivery", "--expected-revision", str(revision + 3))
+            self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "revision", "--run-id", "delivery2", "--expected-revision", str(revision + 4))
+            (root / "paper.md").write_text("targeted revision\n", encoding="utf-8")
+            result = {"schema_version": 1, "record_type": "goalflow_run_result", "goal_id": "g", "stage_id": "revision", "run_id": "delivery2", "status": "succeeded", "summary": ["revised"], "findings": [], "artifacts": [], "blockers": [], "checks": [], "next_step": "validate"}
+            result_path = root / "delivery2-result.json"; result_path.write_text(json.dumps(result), encoding="utf-8")
+            self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "revision", "--run-id", "delivery2", "--result", str(result_path), "--expected-revision", str(revision + 5))
+            command = root / "delivery2-command.json"; command.write_text(json.dumps({"argv": [sys.executable, "-c", "from pathlib import Path; assert Path('paper.md').exists()"], "evidence": ["paper.md"]}), encoding="utf-8")
+            self.run_cli(root, "assurance", "validation-run", "--goal-id", "g", "--run-id", "delivery2", "--check-id", "compile", "--command-file", str(command), "--expected-revision", str(revision + 6))
+            self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "revision", "--status", "succeeded", "--expected-revision", str(revision + 7))
+            child = self.run_cli(root, "assurance", "snapshot-create", "--goal-id", "g", "--expected-revision", str(revision + 8))["snapshot_sha256"]
+            for offset in range(4):
+                targeted = {
+                    "schema_version": 1, "record_type": "goalflow_assessment", "goal_id": "g", "snapshot_sha256": child,
+                    "assessment_kind": "targeted", "assessor": {"type": "model", "actor_id": f"targeted-{offset}", "identity_assertion": "self_attested_unverified"},
+                    "authority": "advisory", "assurance_level": "advisory_self_attested", "findings": [], "coverage": {"run_ids": ["delivery", "delivery2"], "paths": ["paper.md"]},
+                    "limitations": ["delta only"], "verdict": "accept",
+                }
+                path = root / f"targeted-{offset}.json"; path.write_text(json.dumps(targeted), encoding="utf-8")
+                self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(path), "--expected-revision", str(revision + 9 + offset))
+            fifth = root / "targeted-4.json"; targeted["assessor"]["actor_id"] = "targeted-4"; fifth.write_text(json.dumps(targeted), encoding="utf-8")
+            failed = self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(fifth), "--expected-revision", str(revision + 13), expected=2)
+            self.assertIn("targeted reassessment budget exhausted", failed["stderr"])
+
+    def test_full_assessment_budget_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshot, revision = self.prepare_assured_delivery(root)
+            for offset, actor in enumerate(("model-a", "model-b")):
+                record = self.assessment_record(root, snapshot, actor=actor)
+                self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(record), "--expected-revision", str(revision + offset))
+            third = self.assessment_record(root, snapshot, actor="model-c")
+            failed = self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(third), "--expected-revision", str(revision + 2), expected=2)
+            self.assertIn("budget exhausted", failed["stderr"])
+
+
+    def test_new_goal_cannot_silently_downgrade_and_profile_is_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); self.initialize(root)
+            self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "safe default", "--expected-revision", "0")
+            runtime = gf.Runtime(root); goal = runtime.goal(runtime.load(), "g")
+            self.assertEqual(goal["format_version"], 2)
+            self.assertEqual(goal["assurance"]["policy"]["profile"], "paper-review-v1")
+            failed = self.run_cli(root, "goal", "create-legacy", "--goal-id", "legacy", "--objective", "compat", "--expected-revision", "1", expected=2)
+            self.assertIn("compatibility-confirm", failed["stderr"])
+            spoof = gf.paper_assurance_policy(); spoof["validation"]["required"] = False
+            spoof_path = root / "spoof.json"; spoof_path.write_text(json.dumps(spoof), encoding="utf-8")
+            failed = self.run_cli(root, "goal", "create", "--goal-id", "spoof", "--objective", "bad", "--assurance-policy", str(spoof_path), "--expected-revision", "1", expected=2)
+            self.assertIn("cannot be overridden", failed["stderr"])
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "legacy", "--objective", "compat", "--compatibility-confirm", "legacy-v1", "--expected-revision", "1")
+            implicit = subprocess.run([sys.executable, str(CLI), "--project-root", str(root), "recover", "--goal-id", "legacy"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(implicit.returncode, 2)
+            self.assertIn("explicit compatibility", implicit.stderr)
+            self.assertEqual(self.run_cli(root, "recover", "--goal-id", "legacy")["goal_id"], "legacy")
+
+    def test_policy_rejects_unsatisfiable_and_unavailable_verified_identity(self):
+        policy = gf.paper_assurance_policy()
+        policy["profile"] = "custom"
+        policy["budget"]["max_full_assessments"] = 0
+        policy = gf.normalize_policy_profile(policy)
+        with self.assertRaisesRegex(gf.GoalFlowError, "unsatisfiable"):
+            gf.validate_assurance_policy(policy)
+        policy = gf.paper_assurance_policy()
+        policy["profile"] = "custom"
+        policy["approval"]["identity_requirement"] = "verified"
+        policy = gf.normalize_policy_profile(policy)
+        with self.assertRaisesRegex(gf.GoalFlowError, "trusted host identity provider"):
+            gf.validate_assurance_policy(policy)
+
+    def test_approval_approve_then_reject_invalidates_completion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); snapshot, revision = self.prepare_assured_delivery(root)
+            assessment = self.assessment_record(root, snapshot)
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(assessment), "--expected-revision", str(revision))
+            approval = self.approval_record(root, snapshot)
+            self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 1))
+            rejection = self.approval_record(root, snapshot, decision="reject", statement="I reject this exact snapshot.")
+            self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(rejection), "--expected-revision", str(revision + 2))
+            runtime = gf.Runtime(root); goal = runtime.goal(runtime.load(), "g")
+            records = gf.assurance_objects(goal, runtime, "approvals")
+            self.assertEqual(records[-1]["supersedes_sha256"], goal["assurance"]["approvals"][-2]["sha256"])
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "done", "--kind", "completed", "--expected-revision", str(revision + 3))
+            failed = self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "done", "--expected-revision", str(revision + 4), expected=2)
+            self.assertIn("latest final self-attestation", failed["stderr"])
+
+    def test_assessment_accept_then_revise_invalidates_completion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); snapshot, revision = self.prepare_assured_delivery(root)
+            accepted = self.assessment_record(root, snapshot)
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(accepted), "--expected-revision", str(revision))
+            approval = self.approval_record(root, snapshot)
+            self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 1))
+            revised = self.assessment_record(root, snapshot, verdict="revise")
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(revised), "--expected-revision", str(revision + 2))
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "done", "--kind", "completed", "--expected-revision", str(revision + 3))
+            failed = self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "done", "--expected-revision", str(revision + 4), expected=2)
+            self.assertIn("current accepted assessment", failed["stderr"])
+
+    def test_manifest_input_drift_is_authoritatively_reverified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); self.prepare_assured_delivery(root, include_input=True)
+            (root / "source.txt").write_text("drifted\n", encoding="utf-8")
+            failed = self.run_cli(root, "validate", expected=2)
+            self.assertIn("manifest input drifted", failed["stderr"])
+
+    def test_claimed_artifacts_are_in_snapshot_and_reverified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); snapshot, _ = self.prepare_assured_delivery(root, claimed_artifact=True)
+            runtime = gf.Runtime(root); goal = runtime.goal(runtime.load(), "g")
+            binding = next(item for item in goal["assurance"]["snapshots"] if item["sha256"] == snapshot)
+            record = runtime.bound_object(binding["ref"], binding["sha256"])
+            claimed = next(item for item in record["files"] if item["path"] == "claim.txt")
+            self.assertIn("claimed_artifact", claimed["roles"])
+            (root / "claim.txt").write_text("changed\n", encoding="utf-8")
+            self.assertIn("snapshot files changed", self.run_cli(root, "validate", expected=2)["stderr"])
+
+    def test_git_is_not_recorded_as_gate_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", str(root)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+            (root / "seed.txt").write_text("one\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "seed.txt"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "seed"], check=True, stdout=subprocess.DEVNULL)
+            snapshot, _ = self.prepare_assured_delivery(root)
+            runtime = gf.Runtime(root); goal = runtime.goal(runtime.load(), "g")
+            binding = next(item for item in goal["assurance"]["snapshots"] if item["sha256"] == snapshot)
+            record = runtime.bound_object(binding["ref"], binding["sha256"])
+            self.assertNotIn("git", record)
+            (root / "seed.txt").write_text("two\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "seed.txt"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "unscoped"], check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(self.run_cli(root, "validate")["status"], "valid")
+
+    def test_self_attested_validation_does_not_satisfy_default_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); _, revision = self.prepare_assured_delivery(root, record_validation=False)
+            evidence = {"path": "paper.md", "sha256": gf.sha256_file(root / "paper.md"), "bytes": (root / "paper.md").stat().st_size}
+            path = root / "claimed-check.json"; path.write_text(json.dumps({"checks": [{"id": "claim", "status": "passed", "exit_code": 0, "evidence": [evidence]}]}), encoding="utf-8")
+            response = self.run_cli(root, "assurance", "validation-record", "--goal-id", "g", "--run-id", "delivery", "--checks", str(path), "--expected-revision", str(revision))
+            self.assertFalse(response["validation_passed"])
+            self.run_cli(root, "stage", "checkpoint", "--goal-id", "g", "--stage-id", "impl", "--status", "succeeded", "--expected-revision", str(revision + 1))
+            failed = self.run_cli(root, "assurance", "snapshot-create", "--goal-id", "g", "--expected-revision", str(revision + 2), expected=2)
+            self.assertIn("tool validation", failed["stderr"])
+
+    def test_open_major_finding_cannot_accept_and_coverage_is_complete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); snapshot, revision = self.prepare_assured_delivery(root)
+            finding = [{"id": "major-1", "severity": "major", "summary": "unresolved", "status": "open"}]
+            record = self.assessment_record(root, snapshot, findings=finding)
+            failed = self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(record), "--expected-revision", str(revision), expected=2)
+            self.assertIn("open blocker or major", failed["stderr"])
+            payload = json.loads(record.read_text()); payload["findings"] = []; payload["coverage"]["paths"] = []
+            record.write_text(json.dumps(payload), encoding="utf-8")
+            failed = self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(record), "--expected-revision", str(revision), expected=2)
+            self.assertIn("cover every snapshot", failed["stderr"])
+
+    def test_identity_records_are_honest_self_attestations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); snapshot, revision = self.prepare_assured_delivery(root)
+            assessment = self.assessment_record(root, snapshot, actor="same-label")
+            self.run_cli(root, "assurance", "assessment-record", "--goal-id", "g", "--record", str(assessment), "--expected-revision", str(revision))
+            approval = self.approval_record(root, snapshot, approver={"type": "human", "actor_id": "same-label", "role": "author", "identity_assertion": "self_attested_unverified"})
+            self.run_cli(root, "assurance", "approval-record", "--goal-id", "g", "--record", str(approval), "--expected-revision", str(revision + 1))
+            runtime = gf.Runtime(root); goal = runtime.goal(runtime.load(), "g")
+            final = gf.assurance_objects(goal, runtime, "approvals")[-1]
+            self.assertEqual(final["assurance_level"], "final_human_self_attestation")
+            self.assertEqual(final["separation_claim"]["assurance_level"], "self_attested_unverified")
+
+    def test_symlink_alias_and_size_limits_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); (root / "real.txt").write_text("x", encoding="utf-8")
+            link = root / "link.txt"
+            try:
+                link.symlink_to(root / "real.txt")
+            except OSError:
+                link = None
+            if link is not None:
+                with self.assertRaisesRegex(gf.GoalFlowError, "symlink/reparse"):
+                    gf.secure_file_observation(root, "link.txt")
+            for bad in ("file.txt:stream", "CON", "name. ", "dir/name."):
+                with self.assertRaises(gf.GoalFlowError):
+                    gf.safe_relative(bad)
+            large = root / "large.bin"
+            with large.open("wb") as handle:
+                handle.seek(gf.MAX_SINGLE_SCOPED_FILE_BYTES)
+                handle.write(b"x")
+            with self.assertRaisesRegex(gf.GoalFlowError, "exceeds"):
+                gf.secure_file_observation(root, "large.bin")
+            with self.assertRaisesRegex(gf.GoalFlowError, "case aliases"):
+                gf.require_unique_paths(["A.txt", "a.txt"], "test")
+            _, _, output_limited, stdout, _ = gf.execute_bounded_process([sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x'*{gf.MAX_VALIDATION_OUTPUT_BYTES + 65536})"], root)
+            self.assertTrue(output_limited)
+            self.assertTrue(stdout["truncated"])
+            self.assertLessEqual(stdout["captured_bytes"], gf.MAX_VALIDATION_OUTPUT_BYTES)
+
+    def test_runtime_root_and_critical_directory_aliases_fail_closed(self):
+        def alias_directory(link: Path, target: Path) -> bool:
+            if os.name == "nt":
+                process = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+                return process.returncode == 0
+            try:
+                link.symlink_to(target, target_is_directory=True)
+                return True
+            except OSError:
+                return False
+
+        aliases_exercised = 0
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            external_root = base / "external-project"; external_root.mkdir()
+            project = base / "project"; project.mkdir()
+            self.initialize(external_root)
+            if alias_directory(project / ".codex-runtime", external_root / ".codex-runtime"):
+                aliases_exercised += 1
+                failed = self.run_cli(project, "inspect", expected=2)
+                self.assertRegex(failed["stderr"], "symlink/junction/reparse")
+
+            root = base / "child-project"; root.mkdir(); self.initialize(root)
+            objects = root / ".codex-runtime" / "objects"
+            shutil.rmtree(objects)
+            external_objects = base / "external-objects"; (external_objects / "sha256").mkdir(parents=True)
+            if alias_directory(objects, external_objects):
+                aliases_exercised += 1
+                failed = self.run_cli(root, "inspect", expected=2)
+                self.assertRegex(failed["stderr"], "symlink/junction/reparse")
+
+            mutex_root = base / "mutex-project"; mutex_root.mkdir(); self.initialize(mutex_root)
+            external_mutex = base / "external-mutex"; external_mutex.mkdir()
+            if alias_directory(mutex_root / ".codex-runtime" / "mutation.lock", external_mutex):
+                aliases_exercised += 1
+                failed = self.run_cli(mutex_root, "inspect", expected=2)
+                self.assertRegex(failed["stderr"], "symlink/junction/reparse")
+        if aliases_exercised == 0:
+            fake_stat = type("FakeStat", (), {"st_file_attributes": 0x400})()
+            self.assertTrue(gf.is_reparse_stat(fake_stat))
+
+    def test_runtime_state_symlink_and_reparse_detector_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); self.initialize(root)
+            state = root / ".codex-runtime" / "state.json"
+            external = root / "external-state.json"; external.write_bytes(state.read_bytes())
+            state.unlink()
+            try:
+                state.symlink_to(external)
+            except OSError:
+                fake_stat = type("FakeStat", (), {"st_file_attributes": getattr(gf.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)})()
+                self.assertTrue(gf.is_reparse_stat(fake_stat))
+            else:
+                failed = self.run_cli(root, "inspect", expected=2)
+                self.assertRegex(failed["stderr"], "symlink/junction/reparse")
+
+    def test_fsync_dir_only_suppresses_explicit_windows_unsupported_errors(self):
+        with patch.object(gf.os, "open", side_effect=OSError(errno.EIO, "I/O failure")):
+            with self.assertRaises(OSError):
+                gf.fsync_dir(Path("."))
+        with patch.object(gf.os, "name", "nt"), patch.object(gf.os, "open", side_effect=OSError(errno.EACCES, "directory open unsupported")):
+            gf.fsync_dir(Path("."))
+        with patch.object(gf.os, "open", return_value=99), patch.object(gf.os, "fsync", side_effect=OSError(errno.EIO, "sync failure")), patch.object(gf.os, "close"):
+            with self.assertRaises(OSError):
+                gf.fsync_dir(Path("."))
+
+    def test_unchanged_successor_snapshot_is_rejected_without_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, revision = self.prepare_assured_delivery(root)
+            objects = root / ".codex-runtime" / "objects" / "sha256"
+            before_objects = {item.name for item in objects.iterdir()}
+            failed = self.run_cli(root, "assurance", "snapshot-create", "--goal-id", "g", "--expected-revision", str(revision), expected=2)
+            self.assertIn("no substantive", failed["stderr"])
+            self.assertEqual(self.run_cli(root, "inspect")["revision"], revision)
+            self.assertEqual({item.name for item in objects.iterdir()}, before_objects)
+
+    def test_safe_path_schema_cli_bidirectional_parity_and_policy_boundary(self):
+        schema_names = ("run-manifest", "run-result", "runtime-index", "goal-snapshot", "assessment-record", "validation-record")
+        path_schemas = [json.loads((PLUGIN / "assets/schemas" / f"{name}.schema.json").read_text())["$defs"]["path"] for name in schema_names]
+        fixtures = {
+            True: ("a", "a/b", "secret/x", "CONSOLE/report.txt", "résumé/final.md"),
+            False: ("", "/absolute", "../escape", "a/../b", "a\\b", "a//b", "a/", "CON", "con.txt", "dir/PRN.log", "COM1", "dir/COM10.txt", "lpt9.bin", "file.txt:stream", "name. ", "dir/tail.", "control\nname"),
+        }
+        for expected, values in fixtures.items():
+            for value in values:
+                try:
+                    gf.safe_relative(value)
+                    cli_structural = True
+                except gf.GoalFlowError:
+                    cli_structural = False
+                with self.subTest(path=value, expected=expected):
+                    self.assertEqual(cli_structural, expected)
+                    for path_schema in path_schemas:
+                        self.assertEqual(schema_accepts(path_schema, value), expected)
+
+        self.assertEqual(gf.normalize_cli_relative("a\\b"), "a/b")
+        self.assertTrue(schema_accepts(path_schemas[0], "secret/x"))
+        with self.assertRaisesRegex(gf.GoalFlowError, "scoped-path policy"):
+            gf.enforce_scoped_path_policy("secret/x")
+
+        zero = "0" * 64
+        policy_fixture = {
+            "schema_version": 1, "record_type": "goalflow_run_manifest", "goal_id": "g", "stage_id": "s", "run_id": "r",
+            "project_root_identity": "sha256:" + zero, "artifact_root": ".codex-runtime/artifacts/g/s/r",
+            "limits": {"max_files": 1, "max_total_bytes": 1},
+            "inputs": [{"path": "secret/x", "sha256": zero, "bytes": 1, "reason": "policy boundary"}],
+            "outputs": [], "forbidden": ["secrets"], "context_exception": None,
+        }
+        manifest_schema = json.loads((PLUGIN / "assets/schemas/run-manifest.schema.json").read_text())
+        self.assertTrue(schema_accepts(manifest_schema, policy_fixture))
+        with self.assertRaisesRegex(gf.GoalFlowError, "scoped-path policy"):
+            gf.validate_manifest(policy_fixture)
+        self.assertIn("separate CLI scoped-path policy", manifest_schema["$defs"]["path"]["$comment"])
+
+    def test_schema_cli_representative_fixture_parity(self):
+        schemas = {name: json.loads((PLUGIN / "assets/schemas" / f"{name}.schema.json").read_text()) for name in ("run-manifest", "run-result", "run")}
+        zero = "0" * 64
+        manifest = {
+            "schema_version": 1, "record_type": "goalflow_run_manifest", "goal_id": "g", "stage_id": "s", "run_id": "r",
+            "project_root_identity": "sha256:" + zero, "artifact_root": ".codex-runtime/artifacts/g/s/r",
+            "limits": {"max_files": 2, "max_total_bytes": 10},
+            "inputs": [{"path": "in.txt", "sha256": zero, "bytes": 1, "reason": "input"}],
+            "outputs": [{"path": "out.txt", "kind": "project_deliverable"}], "forbidden": ["secrets"], "context_exception": None,
+        }
+        result = {
+            "schema_version": 1, "record_type": "goalflow_run_result", "goal_id": "g", "stage_id": "s", "run_id": "r",
+            "status": "succeeded", "summary": ["done"], "findings": [], "artifacts": ["out.txt"], "blockers": [],
+            "checks": [{"id": "unit", "status": "passed", "exit_code": 0, "evidence_ref": "unit.log"}], "next_step": "review",
+        }
+        run = {
+            "schema_version": 1, "record_type": "goalflow_run", "goal_id": "g", "stage_id": "s", "run_id": "r", "objective": "work",
+            "profile": "Executor", "actor_id": "actor", "leaf_only": True, "writer": False, "status": "prepared", "revision": 0,
+            "manifest_ref": f"objects/sha256/{zero}.json", "manifest_sha256": zero, "result_ref": None, "result_sha256": None,
+            "retry_of": None, "verifies_run_id": None,
+        }
+
+        def cli_accepts(kind: str, value: dict) -> bool:
+            try:
+                if kind == "run-manifest":
+                    gf.validate_manifest(value)
+                elif kind == "run-result":
+                    gf.validate_result(value)
+                else:
+                    stage = {"schema_version": 1, "record_type": "goalflow_stage", "goal_id": "g", "stage_id": "s", "kind": "implementation", "status": "pending", "revision": 0, "supersedes_stage_id": None, "run_ids": ["r"]}
+                    goal = {"schema_version": 1, "record_type": "goalflow_goal", "goal_id": "g", "objective": "goal", "status": "draft", "revision": 0, "stage_order": ["s"], "stages": {"s": stage}, "runs": {"r": value}, "current_stage_id": None, "issues": []}
+                    gf.validate_goal(goal, "g")
+                return True
+            except gf.GoalFlowError:
+                return False
+
+        cases = [("run-manifest", manifest), ("run-result", result), ("run", run)]
+        invalid_updates = {
+            "run-manifest": [("goal_id", "bad/id"), ("artifact_root", "artifacts/g/s/r")],
+            "run-result": [("run_id", "bad/id"), ("artifacts", ["../escape"]), ("artifacts", ["CON"]), ("artifacts", ["a\\b"])],
+            "run": [("actor_id", "bad/id"), ("result_ref", f"objects/sha256/{zero}.json")],
+        }
+        for kind, valid_fixture in cases:
+            with self.subTest(kind=kind, validity="valid"):
+                self.assertTrue(cli_accepts(kind, copy.deepcopy(valid_fixture)))
+                self.assertTrue(schema_accepts(schemas[kind], copy.deepcopy(valid_fixture)))
+            for field, replacement in invalid_updates[kind]:
+                fixture = copy.deepcopy(valid_fixture); fixture[field] = replacement
+                with self.subTest(kind=kind, field=field):
+                    self.assertFalse(cli_accepts(kind, copy.deepcopy(fixture)))
+                    self.assertFalse(schema_accepts(schemas[kind], copy.deepcopy(fixture)))
+
+        aggregate_only = copy.deepcopy(result); aggregate_only["summary"] = ["a" * 700, "b" * 700]
+        self.assertTrue(schema_accepts(schemas["run-result"], aggregate_only))
+        self.assertFalse(cli_accepts("run-result", aggregate_only))
+        self.assertIn("aggregate summary", schemas["run-result"]["$comment"])
+
+    def test_schema_key_constraints_match_python_validation_source(self):
+        policy_schema = json.loads((PLUGIN / "assets/schemas/assurance-policy.schema.json").read_text())
+        assessment_schema = json.loads((PLUGIN / "assets/schemas/assessment-record.schema.json").read_text())
+        snapshot_schema = json.loads((PLUGIN / "assets/schemas/goal-snapshot.schema.json").read_text())
+        for name in ("run-manifest", "run-result", "run"):
+            schema = json.loads((PLUGIN / "assets/schemas" / f"{name}.schema.json").read_text())
+            self.assertEqual(schema["$defs"]["id"]["pattern"], gf.ID_PATTERN)
+        for name in ("run-manifest", "run-result", "runtime-index", "goal-snapshot", "assessment-record", "validation-record"):
+            schema = json.loads((PLUGIN / "assets/schemas" / f"{name}.schema.json").read_text())
+            self.assertEqual(schema["$defs"]["path"], gf.safe_path_schema())
+        self.assertTrue(policy_schema["properties"]["assessment"]["properties"]["assessor_types"]["uniqueItems"])
+        self.assertEqual(set(assessment_schema["properties"]["findings"]["items"]["properties"]["severity"]["enum"]), gf.FINDING_SEVERITIES)
+        self.assertEqual(set(assessment_schema["properties"]["findings"]["items"]["properties"]["status"]["enum"]), gf.FINDING_STATUSES)
+        self.assertEqual(set(snapshot_schema["properties"]["files"]["items"]["properties"]["roles"]["items"]["enum"]), {"manifest_input", "project_deliverable", "run_artifact", "claimed_artifact"})
+        duplicate = gf.paper_assurance_policy(); duplicate["profile"] = "custom"; duplicate["assessment"]["assessor_types"] = ["model", "model"]
+        duplicate = gf.normalize_policy_profile(duplicate)
+        with self.assertRaisesRegex(gf.GoalFlowError, "duplicate"):
+            gf.validate_assurance_policy(duplicate)
 
 
 class LegacyEligibilityTests(unittest.TestCase):
