@@ -318,6 +318,69 @@ class GoalFlowContractTests(unittest.TestCase):
             self.run_cli(root, "lock", "release", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--expected-revision", "7")
             self.assertIsNone(self.run_cli(root, "inspect")["writer_slot"])
 
+    def prepare_locked_assured_writer(self, root: Path) -> int:
+        self.initialize(root)
+        self.run_cli(root, "goal", "create", "--goal-id", "g", "--objective", "assured writer", "--expected-revision", "0")
+        self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "impl", "--kind", "implementation", "--expected-revision", "1")
+        self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "impl", "--expected-revision", "2")
+        manifest = {
+            "schema_version": 1, "record_type": "goalflow_run_manifest",
+            "goal_id": "g", "stage_id": "impl", "run_id": "writer",
+            "project_root_identity": gf.project_identity(root),
+            "artifact_root": ".codex-runtime/artifacts/g/impl/writer",
+            "limits": {"max_files": 1, "max_total_bytes": 64},
+            "inputs": [],
+            "outputs": [{"path": "paper.md", "kind": "project_deliverable"}],
+            "forbidden": ["secrets"], "context_exception": None,
+        }
+        manifest_path = root / "writer-manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "writer", "--objective", "write paper", "--profile", "Executor", "--actor-id", "writer-session", "--manifest", str(manifest_path), "--writer", "--expected-revision", "3")
+        self.run_cli(root, "lock", "acquire", "--goal-id", "g", "--stage-id", "impl", "--run-id", "writer", "--target", "paper.md", "--expected-revision", "4")
+        self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "impl", "--run-id", "writer", "--expected-revision", "5")
+        (root / "paper.md").write_text("writer output\n", encoding="utf-8")
+        result = {
+            "schema_version": 1, "record_type": "goalflow_run_result",
+            "goal_id": "g", "stage_id": "impl", "run_id": "writer",
+            "status": "succeeded", "summary": ["implementation complete"],
+            "findings": [], "artifacts": [], "blockers": [], "checks": [],
+            "next_step": "validate",
+        }
+        result_path = root / "writer-result.json"
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "impl", "--run-id", "writer", "--result", str(result_path), "--expected-revision", "6")
+        return 7
+
+    def test_successful_writer_checkpoint_waits_for_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revision = self.prepare_locked_assured_writer(root)
+            runtime = gf.Runtime(root)
+            goal = runtime.goal(runtime.load(), "g")
+            self.assertEqual(goal["runs"]["writer"]["status"], "awaiting_validation")
+            self.assertEqual(gf.run_result(goal["runs"]["writer"], runtime)["status"], "succeeded")
+
+            self.run_cli(root, "lock", "release", "--goal-id", "g", "--stage-id", "impl", "--run-id", "writer", "--expected-revision", str(revision))
+            failed = self.run_cli(root, "assurance", "snapshot-create", "--goal-id", "g", "--expected-revision", str(revision + 1), expected=2)
+            self.assertIn("latest delivery Run is not succeeded", failed["stderr"])
+
+    def test_release_recovers_historical_succeeded_writer_with_held_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revision = self.prepare_locked_assured_writer(root)
+            runtime = gf.Runtime(root)
+            with runtime.mutation("synthesize historical writer checkpoint", revision) as state:
+                base_revision = state["revision"]
+                goal = runtime.goal(state, "g")
+                goal["runs"]["writer"]["status"] = "succeeded"
+                runtime.commit_goal(state, goal, base_revision=base_revision)
+            revision += 1
+
+            self.run_cli(root, "lock", "release", "--goal-id", "g", "--stage-id", "impl", "--run-id", "writer", "--expected-revision", str(revision))
+            self.assertIsNone(self.run_cli(root, "inspect")["writer_slot"])
+            failed = self.run_cli(root, "assurance", "snapshot-create", "--goal-id", "g", "--expected-revision", str(revision + 1), expected=2)
+            self.assertIn("lack current passing tool validation", failed["stderr"])
+
     def empty_manifest(self, root: Path, goal_id: str, stage_id: str, run_id: str) -> Path:
         manifest = {
             "schema_version": 1, "record_type": "goalflow_run_manifest",

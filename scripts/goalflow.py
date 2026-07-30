@@ -2202,7 +2202,15 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
             result_ref, result_hash = runtime.object_write(result)
             run["result_ref"] = result_ref
             run["result_sha256"] = result_hash
-            run["status"] = "awaiting_validation" if result["status"] == "needs_review" else result["status"]
+            # A writer's implementation claim is never final workflow authority.
+            # Preserve the bound Result, but keep successful writers at the
+            # validation boundary until the applicable acceptance gate advances
+            # the Run.
+            run["status"] = (
+                "awaiting_validation"
+                if result["status"] == "needs_review" or (run["writer"] and result["status"] == "succeeded")
+                else result["status"]
+            )
             run["revision"] += 1
         goal["revision"] += 1
         runtime.commit_goal(state, goal, base_revision=base)
@@ -2231,7 +2239,17 @@ def command_lock(args: argparse.Namespace) -> dict[str, Any]:
             if not slot or (slot["goal_id"], slot["stage_id"], slot["run_id"]) != (args.goal_id, args.stage_id, args.run_id):
                 raise GoalFlowError("writer slot identity mismatch")
             goal = runtime.goal(state, args.goal_id)
-            if goal["runs"][args.run_id]["status"] not in {"awaiting_validation", "failed", "partial", "blocked"}:
+            run = goal["runs"].get(args.run_id)
+            if not run or run["stage_id"] != args.stage_id or not run["writer"]:
+                raise GoalFlowError("writer slot does not reference a writer Run")
+            releasable = run["status"] in {"awaiting_validation", "failed", "partial", "blocked"}
+            if run["status"] == "succeeded":
+                # Compatibility recovery for runtimes produced before successful
+                # writer checkpoints were normalized to awaiting_validation.
+                # Require the exact bound successful Result; assurance validation,
+                # snapshot, assessment, and approval gates remain unchanged.
+                releasable = run_result(run, runtime)["status"] == "succeeded"
+            if not releasable:
                 raise GoalFlowError("writer Run lacks checkpoint evidence")
             state["writer_slot"] = None
         else:
