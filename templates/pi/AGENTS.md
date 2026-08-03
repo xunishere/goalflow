@@ -2,9 +2,10 @@
 
 ## Roles
 
-- The main conversation is the planner: define scope, split work, review evidence, and communicate decisions.
+- All user-requested tasks follow the role-based division of labor by default: the main conversation is the planner (define scope, split work, review evidence, and communicate decisions).
 - Delegate command execution, bulk parsing, environment changes, and multi-file edits to an `executor`.
 - Delegate bounded read-only discovery to a `scout`.
+- Small scope is not a reason to run discovery or edits directly in the main context.
 - Give every recoverable delegation a unique `task_id` and an explicit workspace.
 
 ## Task-root resolution
