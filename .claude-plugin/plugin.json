@@ -1,0 +1,19 @@
+{
+  "name": "goalflow",
+  "version": "0.4.0",
+  "description": "Deterministic Goal/Stage/Run orchestration with recoverable task records and immutable snapshot assurance.",
+  "author": {
+    "name": "Local developer"
+  },
+  "homepage": "https://github.com/xunishere/goalflow",
+  "repository": "https://github.com/xunishere/goalflow",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "pi",
+    "orchestration",
+    "workflow",
+    "recovery"
+  ],
+  "skills": "./skills/"
+}

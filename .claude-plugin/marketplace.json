@@ -1,0 +1,30 @@
+{
+  "name": "goalflow",
+  "owner": {
+    "name": "xunishere"
+  },
+  "metadata": {
+    "description": "GoalFlow: local, dependency-free Goal/Stage/Run orchestration with recoverable task records."
+  },
+  "plugins": [
+    {
+      "name": "goalflow",
+      "source": "./",
+      "description": "Deterministic Goal/Stage/Run orchestration with recoverable task records and immutable snapshot assurance.",
+      "version": "0.4.0",
+      "author": {
+        "name": "Local developer"
+      },
+      "homepage": "https://github.com/xunishere/goalflow",
+      "repository": "https://github.com/xunishere/goalflow",
+      "keywords": [
+        "claude-code",
+        "codex",
+        "pi",
+        "orchestration",
+        "workflow",
+        "recovery"
+      ]
+    }
+  ]
+}

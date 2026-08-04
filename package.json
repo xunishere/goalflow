@@ -5,7 +5,10 @@
   "description": "GoalFlow Goal/Stage/Run orchestration and recoverable task records for Pi and Codex",
   "keywords": ["pi-package", "goalflow", "workflow"],
   "files": [
+    ".claude-plugin",
     ".codex-plugin",
+    "AGENT.md",
+    "CLAUDE.md",
     "README.md",
     "assets",
     "docs",

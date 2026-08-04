@@ -4,6 +4,10 @@ GoalFlow is one local, dependency-free workflow product for Pi and Codex. It com
 
 GoalFlow is not a scheduler and installs no daemon, hook, MCP server, dispatcher, or custom agent. No license file is currently included.
 
+## Requirements
+
+Python 3.11 or newer (the core uses `datetime.UTC`). There is no third-party runtime dependency. If the default `python3` on `PATH` is older, name a newer interpreter explicitly — `python3.13 scripts/goalflow.py ...` — or set `GOALFLOW_PYTHON` for the Pi extension.
+
 ## Host entry points
 
 ### Pi package
@@ -20,6 +24,19 @@ The extension registers `/goalflow` and the `goalflow_task` tool. Both delegate 
 ### Codex plugin
 
 The existing `.codex-plugin/plugin.json` entry loads the same GoalFlow skill and core. Install `goalflow@personal` from the configured personal marketplace, then restart Codex or begin a new session. Plugin installation itself does not alter projects.
+
+### Claude Code plugin
+
+`.claude-plugin/plugin.json` loads the same GoalFlow skill and core, and `.claude-plugin/marketplace.json` lets the repository act as its own single-plugin marketplace:
+
+```bash
+claude plugin marketplace add xunishere/goalflow    # or a local clone path
+claude plugin install goalflow@goalflow
+```
+
+Restart Claude Code or begin a new session afterwards — plugins are loaded at session start, so a running session will not pick up a freshly installed one. The skill invokes `python3 <plugin-root>/scripts/goalflow.py` directly, so no shell wrapper named `goalflow` is required. Plugin installation itself does not alter projects, and GoalFlow registers no command, hook, agent, or MCP server.
+
+Repository-level agent guidance lives in [CLAUDE.md](CLAUDE.md), which Claude Code loads automatically when this repository is the working directory; [AGENT.md](AGENT.md) points at the same file for agents that follow the `AGENTS.md` convention.
 
 ## Recoverable task records
 

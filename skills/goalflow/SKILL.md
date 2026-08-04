@@ -1,11 +1,11 @@
 ---
 name: goalflow
-description: Use when a Pi or Codex project needs recoverable task execution records or a multi-Goal workflow with ordered Stages, bounded Runs, exact writer ownership, independent validation, and fail-closed recovery or migration.
+description: Use when a Pi, Codex, or Claude Code project needs recoverable task execution records or a multi-Goal workflow with ordered Stages, bounded Runs, exact writer ownership, independent validation, and fail-closed recovery or migration.
 ---
 
 # GoalFlow
 
-GoalFlow is one orchestration product, not a scheduler. It uses the deterministic standard-library CLI at `../../scripts/goalflow.py`: Goal/Stage/Run authority remains beneath the selected project's `.codex-runtime`, while every delegated task has its own `state.json`, `artifacts/`, and safe lock in a host-resolved task store. The same core serves Pi and Codex; package/plugin installation never edits a project, installs agents, or creates hooks.
+GoalFlow is one orchestration product, not a scheduler. It uses the deterministic standard-library CLI at `../../scripts/goalflow.py`: Goal/Stage/Run authority remains beneath the selected project's `.codex-runtime`, while every delegated task has its own `state.json`, `artifacts/`, and safe lock in a host-resolved task store. The same core serves Pi, Codex, and Claude Code; package/plugin installation never edits a project, installs agents, or creates hooks.
 
 ## Respond concisely
 
