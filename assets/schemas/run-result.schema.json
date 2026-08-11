@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://goalflow.local/schemas/run-result.schema.json",
   "title": "GoalFlow Run Result",
-  "$comment": "The CLI additionally enforces canonical JSON size <= 16384 bytes and aggregate summary text <= 1200 characters. JSON Schema cannot express those byte/cross-array totals; maxLength 1200 is only the per-item implementable bound.",
+  "$comment": "Canonical Results remain <= 16384 bytes. Newly prepared Runs select a parent-facing projection before dispatch: control <= 2048 bytes, decision <= 8192 bytes, or explicit evidence <= 16384 bytes. The CLI also enforces profile-specific aggregate text, item-count, single-line, non-duplicate, and embedded-payload-carrier rules. Runs created before result_profile stay on the legacy Result validation path, including read compatibility for up to 100 checks. JSON Schema cannot express those conditional cross-record and canonical-byte constraints.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "record_type", "goal_id", "stage_id", "run_id", "status", "summary", "findings", "artifacts", "blockers", "checks", "next_step"],
@@ -18,9 +18,9 @@
     "verdict": {"enum": ["accept", "revise", "reject", "blocked"]},
     "actor_id": {"$ref": "#/$defs/id"},
     "summary": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 1200}},
-    "findings": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 4096}},
-    "artifacts": {"type": "array", "maxItems": 5, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
-    "blockers": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 4096}},
+    "findings": {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 4096}},
+    "artifacts": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "blockers": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 4096}},
     "checks": {
       "type": "array", "maxItems": 100,
       "items": {

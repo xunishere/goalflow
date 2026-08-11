@@ -28,7 +28,7 @@ Pi packages and project-local resources execute with user permissions and are su
 
 The extension resolves its package root from `import.meta.url` and uses `pi.exec()` with an argv array, not a shell command. Set `GOALFLOW_PYTHON` when the appropriate Python executable is not named `python3` (`python` is the Windows default). It passes Pi's `AbortSignal` but does not impose the previous unsafe generic 30-second hard timeout. Catchable CLI termination removes only the process's own nonce-matched lock; forced termination remains visible to `doctor`.
 
-The `goalflow_task` tool follows Pi's official output contract: `truncateHead` is used for successful JSON and `truncateTail` for errors, with `DEFAULT_MAX_BYTES` (50 KiB) and `DEFAULT_MAX_LINES` (2,000). Truncated output carries an explicit count/size notice and a temporary full-output path. `/goalflow` notifications use the same default limits and state when truncated.
+The `goalflow_task` tool follows Pi's official output contract: `truncateHead` is used for successful JSON and `truncateTail` for errors. Its model-facing GoalFlow control projection is capped at 8 KiB or 200 lines; truncated output carries an explicit count/size notice and a temporary full-output path. The human-facing `/goalflow` notification retains Pi's default limits and states when truncated.
 
 ## Pi task recovery
 

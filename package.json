@@ -2,7 +2,7 @@
   "name": "goalflow",
   "version": "0.4.0",
   "type": "module",
-  "description": "GoalFlow Goal/Stage/Run orchestration and recoverable task records for Pi and Codex",
+  "description": "GoalFlow Goal/Stage/Run orchestration with recoverable task records and bounded parent-context handoffs",
   "keywords": ["pi-package", "goalflow", "workflow"],
   "files": [
     ".codex-plugin",

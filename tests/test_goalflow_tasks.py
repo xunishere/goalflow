@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import errno
 import hashlib
 import json
 import math
@@ -123,6 +124,27 @@ class GoalFlowTaskTests(unittest.TestCase):
             self.assertEqual(done["status"], "done")
             invalid = self.run_cli(root, "update", "demo", "--status", "running", expected=2)
             self.assertIn("cannot update terminal task", invalid["stderr"])
+
+    def test_new_task_context_text_is_bounded_without_breaking_existing_v2_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = self.initialize(root)
+            oversized = self.run_cli(
+                root, "update", "demo", "--status", "running", "--summary",
+                "x" * (tf.MAX_NEW_TASK_SUMMARY_BYTES + 1), expected=2,
+            )
+            self.assertIn("1200 UTF-8 bytes", oversized["stderr"])
+            multiline = self.run_cli(
+                root, "step", "demo", "Inspect", "--status", "running",
+                "--note", "copied\ntranscript", expected=2,
+            )
+            self.assertIn("single-line", multiline["stderr"])
+
+            state = json.loads((task / "state.json").read_text(encoding="utf-8"))
+            state["summary"] = "legacy " + ("y" * 2000)
+            tf.atomic_json(task / "state.json", state)
+            self.assertFalse(tf.state_issues(state, task))
+            self.assertTrue(self.run_cli(root, "status", "demo")["tasks"][0]["schema_valid"])
 
     def test_goal_stage_run_binding_and_task_done_does_not_bypass_acceptance(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -382,7 +404,7 @@ class GoalFlowTaskTests(unittest.TestCase):
             task = self.initialize(root)
 
             class InterleavingLock:
-                def __init__(self, _task_directory):
+                def __init__(self, _task_directory, **_kwargs):
                     pass
 
                 def __enter__(self):
@@ -418,6 +440,56 @@ class GoalFlowTaskTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), source.read_bytes())
             self.assertGreaterEqual(fsync.call_count, 1)
 
+    def test_secure_task_descriptor_survives_post_check_path_substitution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = self.initialize(root)
+            original = (task / "state.json").read_bytes()
+            outside = root / "outside"; outside.mkdir()
+            (outside / "state.json").write_text('{"outside":true}\n', encoding="utf-8")
+            moved = root / "moved-task"
+            with tf.SecureTaskDirectory(task) as secured:
+                task.rename(moved)
+                task.symlink_to(outside, target_is_directory=True)
+                self.assertEqual(tf._secure_read_file(secured.fd, "state.json", max_bytes=tf.MAX_STATE_JSON_BYTES, label="state.json"), original)
+                replacement = json.loads(original)
+                replacement["summary"] = "pinned descriptor write"
+                tf.atomic_json(task / "state.json", replacement, directory_fd=secured.fd)
+            self.assertEqual(json.loads((moved / "state.json").read_text())["summary"], "pinned descriptor write")
+            self.assertEqual((outside / "state.json").read_text(), '{"outside":true}\n')
+
+    def test_heartbeat_rejects_task_substitution_before_secure_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = self.initialize(root)
+            original = (task / "state.json").read_bytes()
+            outside = root / "outside" / task.name
+            outside.mkdir(parents=True)
+            (outside / "state.json").write_bytes(original)
+            moved = root / "moved-task"
+            real_open = tf.open_secure_directory
+            substituted = False
+
+            def substitute_then_open(path):
+                nonlocal substituted
+                if not substituted:
+                    substituted = True
+                    task.rename(moved)
+                    task.symlink_to(outside, target_is_directory=True)
+                return real_open(path)
+
+            with mock.patch.object(tf, "open_secure_directory", side_effect=substitute_then_open):
+                with self.assertRaisesRegex(tf.GoalFlowTaskError, "securely open task-store directory"):
+                    tf.command_heartbeat(mock.Mock(task_id=task.name), root.resolve())
+            self.assertEqual((moved / "state.json").read_bytes(), original)
+            self.assertEqual((outside / "state.json").read_bytes(), original)
+
+    def test_directory_fsync_propagates_non_windows_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(tf.os, "fsync", side_effect=OSError(errno.EIO, "I/O error")):
+                with self.assertRaisesRegex(tf.GoalFlowTaskError, "cannot fsync directory"):
+                    tf.fsync_dir(Path(directory))
+
     def test_migration_backup_completes_before_state_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -428,14 +500,14 @@ class GoalFlowTaskTests(unittest.TestCase):
             real_backup = tf.durable_backup
             real_atomic = tf.atomic_json
 
-            def observed_backup(source, destination):
-                real_backup(source, destination)
+            def observed_backup(source, destination, **kwargs):
+                real_backup(source, destination, **kwargs)
                 events.append("backup-durable")
 
-            def observed_atomic(path, value):
+            def observed_atomic(path, value, **kwargs):
                 if path.name == "state.json":
                     events.append("state-replace")
-                real_atomic(path, value)
+                real_atomic(path, value, **kwargs)
 
             args = mock.Mock(task_id=["legacy"], apply=True)
             with mock.patch.object(tf, "durable_backup", side_effect=observed_backup), mock.patch.object(tf, "atomic_json", side_effect=observed_atomic):
@@ -475,6 +547,58 @@ class GoalFlowTaskTests(unittest.TestCase):
             self.assertTrue(valid, detail)
             selected, source = tf.resolve_task_root(None, str(project), "codex")
             self.assertEqual((selected, source), ((runtime / "tasks").resolve(), "codex"))
+
+    def test_active_runtime_requires_every_bound_migration_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory); self.initialize_runtime(project)
+            routing = project / "plan" / "orchestration" / "routing.json"
+            routing.parent.mkdir(parents=True); routing.write_text('{"route":"bound"}\n', encoding="utf-8")
+            state_path = project / ".codex-runtime" / "state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            relative = routing.relative_to(project).as_posix()
+            state["migration"] = {
+                "status": "active",
+                "authority_binding": {
+                    "migration_id": "migration-test",
+                    "plan_sha256": hashlib.sha256(b"plan").hexdigest(),
+                    "paths": [{"path": relative, "sha256": hashlib.sha256(routing.read_bytes()).hexdigest()}],
+                },
+                "mutation_count_since_cutover": 0,
+            }
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            valid, detail = tf.valid_codex_runtime(project)
+            self.assertTrue(valid, detail)
+            routing.unlink()
+            valid, detail = tf.valid_codex_runtime(project)
+            self.assertFalse(valid)
+            self.assertIn("migration binding", detail)
+
+    def test_active_and_incident_runtime_reject_casefold_binding_aliases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory); self.initialize_runtime(project)
+            routing = project / "plan" / "routing.json"
+            routing.parent.mkdir(parents=True); routing.write_text('{"route":"bound"}\n', encoding="utf-8")
+            state_path = project / ".codex-runtime" / "state.json"
+            for status in ("active", "incident"):
+                with self.subTest(status=status):
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    digest = hashlib.sha256(routing.read_bytes()).hexdigest()
+                    state["migration"] = {
+                        "status": status,
+                        "authority_binding": {
+                            "migration_id": "migration-test",
+                            "plan_sha256": hashlib.sha256(b"plan").hexdigest(),
+                            "paths": [
+                                {"path": "plan/routing.json", "sha256": digest},
+                                {"path": "plan/Routing.json", "sha256": digest},
+                            ],
+                        },
+                        "mutation_count_since_cutover": 0,
+                    }
+                    state_path.write_text(json.dumps(state), encoding="utf-8")
+                    valid, detail = tf.valid_codex_runtime(project)
+                    self.assertFalse(valid)
+                    self.assertIn("case-fold alias", detail)
 
     def test_runtime_authority_tree_is_byte_identical_across_task_completion(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -672,7 +796,7 @@ class GoalFlowTaskTests(unittest.TestCase):
             state_path = task / "state.json"
             state_path.write_text('{"task_id":"legacy","status":"active"}\n', encoding="utf-8")
             class ReformattingLock:
-                def __init__(self, _directory): pass
+                def __init__(self, _directory, **_kwargs): pass
                 def __enter__(self):
                     value = json.loads(state_path.read_text())
                     state_path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")

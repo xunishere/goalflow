@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -160,6 +161,184 @@ class GoalFlowContractTests(unittest.TestCase):
         with self.assertRaises(gf.GoalFlowError):
             gf.validate_manifest(manifest)
 
+    def test_manifest_rejects_caller_context_payload(self):
+        manifest = {
+            "schema_version": 1, "record_type": "goalflow_run_manifest",
+            "goal_id": "g", "stage_id": "s", "run_id": "r",
+            "project_root_identity": "sha256:" + "0" * 64,
+            "artifact_root": ".codex-runtime/artifacts/g/s/r",
+            "limits": {"max_files": 1, "max_total_bytes": 1},
+            "inputs": [], "outputs": [], "forbidden": ["secrets"],
+            "context_exception": {"prior_summary": "copied parent transcript"},
+        }
+        with self.assertRaisesRegex(gf.GoalFlowError, "canonical telemetry envelope"):
+            gf.validate_manifest(manifest)
+        schema = json.loads((PLUGIN / "assets/schemas/run-manifest.schema.json").read_text())
+        self.assertFalse(schema_accepts(schema, manifest))
+
+    def test_run_telemetry_is_bounded_provenance_tagged_and_reports_input_reuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            source.write_text("payload", encoding="utf-8")
+            self.initialize(root)
+            self.run_cli(root, "goal", "create-legacy", "--goal-id", "g", "--objective", "reuse", "--compatibility-confirm", "legacy-v1", "--expected-revision", "0")
+            self.run_cli(root, "stage", "append", "--goal-id", "g", "--stage-id", "impl", "--kind", "implementation", "--expected-revision", "1")
+            self.run_cli(root, "stage", "activate", "--goal-id", "g", "--stage-id", "impl", "--expected-revision", "2")
+
+            def manifest_for(run_id: str, locator: dict | None = None) -> dict:
+                item = {
+                    "path": "source.txt", "sha256": gf.sha256_file(source),
+                    "bytes": source.stat().st_size, "reason": "fixture reason is never telemetry",
+                }
+                if locator is not None:
+                    item["locator"] = copy.deepcopy(locator)
+                return {
+                    "schema_version": 1, "record_type": "goalflow_run_manifest",
+                    "goal_id": "g", "stage_id": "impl", "run_id": run_id,
+                    "project_root_identity": gf.project_identity(root),
+                    "artifact_root": f".codex-runtime/artifacts/g/impl/{run_id}",
+                    "limits": {"max_files": 1, "max_total_bytes": 64},
+                    "inputs": [item], "outputs": [], "forbidden": ["secrets"],
+                    "context_exception": None,
+                }
+
+            first_path = root / "first-manifest.json"
+            first_path.write_text(json.dumps(manifest_for("first")), encoding="utf-8")
+            first = self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "first", "--objective", "first", "--profile", "Executor", "--actor-id", "actor-a", "--manifest", str(first_path), "--expected-revision", "3")
+            self.assertEqual(first["result_profile"], "control")
+            telemetry = first["telemetry"]
+            gf.validate_run_telemetry(telemetry)
+            self.assertLessEqual(len(gf.canonical_bytes(telemetry)), gf.MAX_RUN_TELEMETRY_BYTES)
+            serialized = json.dumps(telemetry, sort_keys=True)
+            for forbidden in gf.TELEMETRY_FORBIDDEN_KEYS:
+                self.assertNotIn(f'"{forbidden}"', serialized)
+            self.assertEqual(telemetry["metrics"]["semantic_reused_bytes"], {"value": 0, "provenance": "measured"})
+            self.assertEqual(telemetry["metrics"]["model_assignment"], {"value": "Executor", "provenance": "declared"})
+            for unavailable in ("model_quality", "quota", "cost", "service_latency"):
+                self.assertEqual(telemetry["metrics"][unavailable], {"value": None, "provenance": "unavailable"})
+
+            runtime = gf.Runtime(root, allow_legacy_v1=True)
+            goal = runtime.goal(runtime.load(), "g")
+            first_manifest = gf.run_manifest(goal["runs"]["first"], runtime)
+            self.assertIsNone(first_manifest["context_exception"]["declared_context_exception"])
+            locator = first_manifest["inputs"][0]["locator"]
+            self.assertEqual(locator["reuse"], "created")
+
+            second_path = root / "second-manifest.json"
+            second_path.write_text(json.dumps(manifest_for("second", locator)), encoding="utf-8")
+            second = self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "second", "--objective", "second", "--profile", "Reviewer", "--actor-id", "actor-b", "--manifest", str(second_path), "--result-profile", "decision", "--expected-revision", "4")
+            self.assertEqual(second["result_profile"], "decision")
+            self.assertEqual(second["telemetry"]["metrics"]["semantic_reused_bytes"], {"value": 7, "provenance": "measured"})
+            goal = runtime.goal(runtime.load(), "g")
+            second_manifest = gf.run_manifest(goal["runs"]["second"], runtime)
+            self.assertEqual(goal["runs"]["first"]["result_profile"], "control")
+            self.assertEqual(goal["runs"]["second"]["result_profile"], "decision")
+            self.assertEqual(second_manifest["inputs"][0]["locator"]["reuse"], "reused")
+            self.assertEqual(second_manifest["inputs"][0]["locator"]["sha256"], locator["sha256"])
+
+            result = {
+                "schema_version": 1, "record_type": "goalflow_run_result", "goal_id": "g",
+                "stage_id": "impl", "run_id": "first", "status": "needs_review",
+                "summary": ["bounded"], "findings": [], "artifacts": [], "blockers": [],
+                "checks": [], "next_step": "validate",
+            }
+            gf.validate_result(result)
+            self.assertLessEqual(len(gf.canonical_bytes(result)), gf.MAX_RESULT_BYTES)
+
+    def test_content_addressed_input_reuse_fails_closed_for_unsafe_references(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Input.txt"
+            source.write_text("stable", encoding="utf-8")
+            self.initialize(root)
+            runtime = gf.Runtime(root)
+
+            def manifest(path: str = "Input.txt") -> dict:
+                return {
+                    "schema_version": 1, "record_type": "goalflow_run_manifest",
+                    "goal_id": "g", "stage_id": "s", "run_id": "r",
+                    "project_root_identity": gf.project_identity(root),
+                    "artifact_root": ".codex-runtime/artifacts/g/s/r",
+                    "limits": {"max_files": 2, "max_total_bytes": 64},
+                    "inputs": [{"path": path, "sha256": gf.sha256_file(source), "bytes": 6, "reason": "fixture"}],
+                    "outputs": [], "forbidden": ["secrets"], "context_exception": None,
+                }
+
+            prepared = manifest()
+            gf.prepare_manifest_input_bindings(runtime, prepared, "Executor")
+            locator = copy.deepcopy(prepared["inputs"][0]["locator"])
+
+            missing = manifest(); missing_digest = "e" * 64
+            missing["inputs"][0]["locator"] = {**locator, "ref": f"objects/sha256/{missing_digest}.json", "sha256": missing_digest}
+            with self.assertRaisesRegex(gf.GoalFlowError, "missing|unreadable"):
+                gf.prepare_manifest_input_bindings(runtime, missing, "Executor")
+
+            malformed_ref, malformed_digest = runtime.object_write({})
+            malformed = manifest()
+            malformed["inputs"][0]["locator"] = {**locator, "ref": malformed_ref, "sha256": malformed_digest}
+            with self.assertRaisesRegex(gf.GoalFlowError, "malformed"):
+                gf.prepare_manifest_input_bindings(runtime, malformed, "Executor")
+
+            drifted = manifest(); drifted["inputs"][0]["locator"] = copy.deepcopy(locator)
+            source.write_text("change", encoding="utf-8")
+            with self.assertRaisesRegex(gf.GoalFlowError, "drift"):
+                gf.prepare_manifest_input_bindings(runtime, drifted, "Executor")
+            source.write_text("stable", encoding="utf-8")
+
+            traversal = manifest(); traversal["inputs"][0]["path"] = "../Input.txt"
+            with self.assertRaisesRegex(gf.GoalFlowError, "safe normalized"):
+                gf.prepare_manifest_input_bindings(runtime, traversal, "Executor")
+
+            symlink = root / "linked.txt"
+            try:
+                symlink.symlink_to(source.name)
+            except OSError:
+                pass
+            else:
+                linked = manifest("linked.txt")
+                with self.assertRaisesRegex(gf.GoalFlowError, "symlink|reparse"):
+                    gf.prepare_manifest_input_bindings(runtime, linked, "Executor")
+
+            aliased = manifest("input.txt")
+            aliased["inputs"][0]["locator"] = copy.deepcopy(locator)
+            with self.assertRaisesRegex(gf.GoalFlowError, "alias"):
+                gf.load_input_reference(runtime, aliased, aliased["inputs"][0])
+
+    def test_reuse_observation_rejects_ancestor_symlink_before_directory_dereference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "project"
+            external = base / "external"
+            root.mkdir()
+            external.mkdir()
+            (external / "input.txt").write_text("outside", encoding="utf-8")
+            linked = root / "linked"
+            try:
+                linked.symlink_to(external, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+
+            real_listdir = gf.os.listdir
+            path_enumerations = []
+
+            def guarded_listdir(target):
+                if not isinstance(target, int):
+                    path_enumerations.append(os.fspath(target))
+                    if Path(target) == linked:
+                        raise AssertionError("symlinked ancestor was dereferenced during alias inspection")
+                return real_listdir(target)
+
+            with patch.object(gf.os, "listdir", side_effect=guarded_listdir) as listdir_spy:
+                supported = set(gf.os.supports_fd)
+                supported.add(listdir_spy)
+                with patch.object(gf.os, "supports_fd", supported):
+                    with self.assertRaisesRegex(gf.GoalFlowError, "symlink/reparse"):
+                        gf.secure_reuse_input_observation(root, "linked/input.txt", max_bytes=64)
+
+            self.assertEqual(path_enumerations, [])
+            self.assertEqual(listdir_spy.call_count, 1)
+
     def test_init_goal_stage_and_revision_guard(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -172,7 +351,8 @@ class GoalFlowContractTests(unittest.TestCase):
             self.run_cli(root, "stage", "activate", "--goal-id", "g1", "--stage-id", "planning-1", "--expected-revision", "3")
             report = self.run_cli(root, "recover", "--goal-id", "g1")
             self.assertEqual(report["current_stage_id"], "planning-1")
-            self.assertEqual(report["next_action"], "inspect_active_runs")
+            self.assertEqual(report["next_action"], "prepare_bounded_run")
+            self.assertLessEqual(len(gf.canonical_bytes(report)), gf.MAX_RECOVERY_BYTES)
             validation = self.run_cli(root, "validate")
             self.assertEqual(validation["goals_validated"], 1)
 
@@ -259,6 +439,70 @@ class GoalFlowContractTests(unittest.TestCase):
         with self.assertRaises(gf.GoalFlowError):
             gf.bounded_view({"value": "界" * 6000}, label="fixture")
 
+    def test_new_result_context_is_single_line_bounded_and_nonrepetitive(self):
+        result = {
+            "schema_version": 1, "record_type": "goalflow_run_result",
+            "goal_id": "g", "stage_id": "s", "run_id": "r", "status": "needs_review",
+            "summary": ["one canonical outcome"], "findings": ["F1: scoped issue"],
+            "artifacts": ["report.txt"], "blockers": [], "checks": [], "next_step": "validate report.txt",
+        }
+        gf.validate_result(result)
+        gf.validate_new_result_context(result, "control")
+        decision = copy.deepcopy(result)
+        decision["findings"] = ["d " * 250]
+        with self.assertRaisesRegex(gf.GoalFlowError, "entry exceeds"):
+            gf.validate_new_result_context(decision, "control")
+        gf.validate_new_result_context(decision, "decision")
+        evidence = copy.deepcopy(result)
+        evidence["findings"] = [f"E{index:02d}: " + ("e" * 180) for index in range(13)]
+        with self.assertRaisesRegex(gf.GoalFlowError, "count exceeds"):
+            gf.validate_new_result_context(evidence, "decision")
+        gf.validate_new_result_context(evidence, "evidence")
+        byte_heavy = copy.deepcopy(result)
+        byte_heavy["summary"] = ["界" * 600]
+        with self.assertRaisesRegex(gf.GoalFlowError, "control projection byte budget"):
+            gf.validate_new_result_context(byte_heavy, "control")
+        with self.assertRaisesRegex(gf.GoalFlowError, "invalid Run Result projection"):
+            gf.validate_new_result_context(result, "unbounded")
+        duplicate = copy.deepcopy(result)
+        duplicate["next_step"] = "one canonical outcome"
+        with self.assertRaisesRegex(gf.GoalFlowError, "repeats parent-facing text"):
+            gf.validate_new_result_context(duplicate, "control")
+        multiline = copy.deepcopy(result)
+        multiline["findings"] = ["line one\nline two"]
+        with self.assertRaisesRegex(gf.GoalFlowError, "single-line"):
+            gf.validate_new_result_context(multiline, "control")
+        raw_field = copy.deepcopy(result); raw_field["transcript"] = "payload"
+        with self.assertRaisesRegex(gf.GoalFlowError, "incomplete or unknown"):
+            gf.validate_result(raw_field)
+        embedded = copy.deepcopy(result); embedded["summary"] = ["data:image/png;base64,AAAA"]
+        with self.assertRaisesRegex(gf.GoalFlowError, "embedded payload carrier"):
+            gf.validate_new_result_context(embedded, "evidence")
+        encoded = copy.deepcopy(result); encoded["findings"] = ["A" * 256]
+        with self.assertRaisesRegex(gf.GoalFlowError, "embedded payload carrier"):
+            gf.validate_new_result_context(encoded, "evidence")
+        encoded_url = copy.deepcopy(result); encoded_url["findings"] = [("A-_" * 86)[:256]]
+        with self.assertRaisesRegex(gf.GoalFlowError, "embedded payload carrier"):
+            gf.validate_new_result_context(encoded_url, "evidence")
+        encoded_url_padded = copy.deepcopy(result); encoded_url_padded["findings"] = [("A-_" * 85)[:254] + "=="]
+        with self.assertRaisesRegex(gf.GoalFlowError, "embedded payload carrier"):
+            gf.validate_new_result_context(encoded_url_padded, "evidence")
+        markup = copy.deepcopy(result); markup["summary"] = ["<picture><source srcset='artifact'>"]
+        with self.assertRaisesRegex(gf.GoalFlowError, "embedded payload carrier"):
+            gf.validate_new_result_context(markup, "evidence")
+        fenced = copy.deepcopy(result); fenced["next_step"] = "~~~payload~~~"
+        with self.assertRaisesRegex(gf.GoalFlowError, "embedded payload carrier"):
+            gf.validate_new_result_context(fenced, "evidence")
+        legacy = copy.deepcopy(result)
+        legacy["summary"] = ["l" * 1_200]
+        legacy["findings"] = ["legacy\ntext"]
+        legacy["checks"] = [
+            {"id": f"c{index}", "status": "passed", "exit_code": 0, "evidence_ref": "legacy.log"}
+            for index in range(100)
+        ]
+        gf.validate_result(legacy)
+        gf.validate_new_result_context(legacy, None)
+
     def test_outputs_pages_legal_long_paths_within_byte_budget(self):
         entries = [
             {"goal_id": "g", "path": f"{index:03d}/" + ("😀" * 4092), "sha256": "0" * 64, "bytes": 1}
@@ -303,18 +547,29 @@ class GoalFlowContractTests(unittest.TestCase):
                 "outputs": [{"path": "build/output.txt", "kind": "project_deliverable"}], "forbidden": ["secrets"], "context_exception": None,
             }
             manifest_path = root / "manifest.json"; manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--objective", "write output", "--profile", "Executor", "--actor-id", "actor-a", "--manifest", str(manifest_path), "--writer", "--expected-revision", "3")
+            prepared = self.run_cli(root, "run", "prepare", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--objective", "write output", "--profile", "Executor", "--actor-id", "actor-a", "--manifest", str(manifest_path), "--writer", "--expected-revision", "3")
+            self.assertEqual(prepared["result_profile"], "control")
             mismatch = self.run_cli(root, "lock", "acquire", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--target", "other.txt", "--expected-revision", "4", expected=2)
             self.assertIn("exactly match", mismatch["stderr"])
             self.run_cli(root, "lock", "acquire", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--target", "build\\output.txt", "--expected-revision", "4")
-            self.assertEqual(self.run_cli(root, "inspect")["writer_slot"]["targets"], ["build/output.txt"])
-            compatible_recovery = self.run_cli(root, "recover", "--goal-id", "g")
+            inspection = self.run_cli(root, "inspect")["writer_slot"]
+            self.assertEqual(inspection["target_count"], 1)
+            self.assertNotIn("targets", inspection)
+            compact_recovery = self.run_cli(root, "recover", "--goal-id", "g")
+            self.assertEqual(compact_recovery["writer_slot"]["target_count"], 1)
+            self.assertEqual(compact_recovery["current_run"]["result_profile"], "control")
+            self.assertNotIn("targets", compact_recovery["writer_slot"])
+            self.assertEqual(compact_recovery["next_action"], "reconcile_writer")
+            compatible_recovery = self.run_cli(root, "recover", "--goal-id", "g", "--legacy-full")
             self.assertEqual(compatible_recovery["writer_slot"]["targets"], ["build/output.txt"])
-            self.assertEqual(compatible_recovery["next_action"], "reconcile_writer")
             self.run_cli(root, "run", "start", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--expected-revision", "5")
             result = {"schema_version": 1, "record_type": "goalflow_run_result", "goal_id": "g", "stage_id": "impl", "run_id": "exec", "status": "needs_review", "summary": ["done"], "findings": [], "artifacts": [], "blockers": [], "checks": [{"id": "unit", "status": "passed", "exit_code": 0, "evidence_ref": "log"}], "next_step": "validate"}
             result_path = root / "result.json"; result_path.write_text(json.dumps(result), encoding="utf-8")
-            self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--result", str(result_path), "--expected-revision", "6")
+            checkpointed = self.run_cli(root, "run", "checkpoint", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--result", str(result_path), "--expected-revision", "6")
+            self.assertEqual(checkpointed["result_profile"], "control")
+            self.assertRegex(checkpointed["result_ref"], r"^objects/sha256/[0-9a-f]{64}\.json$")
+            self.assertEqual(checkpointed["result_sha256"], checkpointed["result_ref"].split("/")[-1][:-5])
+            self.assertEqual(checkpointed["result_bytes"], len(gf.canonical_bytes(result)))
             self.run_cli(root, "lock", "release", "--goal-id", "g", "--stage-id", "impl", "--run-id", "exec", "--expected-revision", "7")
             self.assertIsNone(self.run_cli(root, "inspect")["writer_slot"])
 
@@ -1010,10 +1265,17 @@ class GoalFlowContractTests(unittest.TestCase):
                     self.assertFalse(cli_accepts(kind, copy.deepcopy(fixture)))
                     self.assertFalse(schema_accepts(schemas[kind], copy.deepcopy(fixture)))
 
+        projected_run = copy.deepcopy(run); projected_run["result_profile"] = "evidence"
+        self.assertTrue(cli_accepts("run", projected_run))
+        self.assertTrue(schema_accepts(schemas["run"], projected_run))
+        invalid_profile_run = copy.deepcopy(run); invalid_profile_run["result_profile"] = "unbounded"
+        self.assertFalse(cli_accepts("run", invalid_profile_run))
+        self.assertFalse(schema_accepts(schemas["run"], invalid_profile_run))
+
         aggregate_only = copy.deepcopy(result); aggregate_only["summary"] = ["a" * 700, "b" * 700]
         self.assertTrue(schema_accepts(schemas["run-result"], aggregate_only))
         self.assertFalse(cli_accepts("run-result", aggregate_only))
-        self.assertIn("aggregate summary", schemas["run-result"]["$comment"])
+        self.assertIn("conditional", schemas["run-result"]["$comment"])
 
     def test_schema_key_constraints_match_python_validation_source(self):
         policy_schema = json.loads((PLUGIN / "assets/schemas/assurance-policy.schema.json").read_text())
@@ -1120,6 +1382,213 @@ class MandatoryMigrationRaceTests(unittest.TestCase):
     def test_rollback_fails_closed_without_exact_restore_authority(self):
         source = (PLUGIN / "scripts" / "goalflow.py").read_text()
         self.assertIn("rollback requires an exact separately authorized restore plan", source)
+
+
+class MigrationCutoverEndToEndTests(unittest.TestCase):
+    def migration_fixture(self, root: Path, *, stage: bool = True) -> dict[str, object]:
+        checkpoint = root / "plan" / "orchestration" / "state.json"
+        route = root / "plan" / "routing.json"
+        checkpoint.parent.mkdir(parents=True)
+        route.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_bytes = b'{"current_task":{"id":"legacy"}}\n'
+        route_bytes = b'{"runtime":"legacy"}\n'
+        checkpoint.write_bytes(checkpoint_bytes)
+        route.write_bytes(route_bytes)
+        snapshot = [{"path": "plan/orchestration/state.json"}, {"path": "plan/routing.json"}]
+        _, h1 = gf.snapshot_observation(root, snapshot)
+        plan = {
+            "record_type": "goalflow_migration_plan",
+            "migration_id": "m1",
+            "project_root_identity": gf.project_identity(root),
+            "legacy_snapshot": snapshot,
+            "legacy_snapshot_sha256": h1,
+            "legacy_checkpoint": "plan/orchestration/state.json",
+            "routing": [{
+                "path": "plan/routing.json",
+                "before_sha256": gf.sha256_bytes(route_bytes),
+                "after_text": '{"runtime":"goalflow"}\n',
+            }],
+        }
+        plan_path = root / "migration-plan.json"
+        plan_path.write_bytes(gf.canonical_bytes(plan))
+        attestation = {
+            "record_type": "goalflow_legacy_quiescence_attestation",
+            "migration_id": "m1",
+            "plan_sha256": gf.sha256_bytes(gf.canonical_bytes(plan)),
+            "legacy_snapshot_sha256": h1,
+        }
+        attestation["attestation_sha256"] = gf.sha256_bytes(gf.canonical_bytes(attestation))
+        attestation_path = root / "attestation.json"
+        attestation_path.write_bytes(gf.canonical_bytes(attestation))
+        common = {"project_root": str(root), "plan": str(plan_path), "attestation": str(attestation_path)}
+        if stage:
+            gf.command_migrate(Namespace(migrate_action="stage", **common))
+            gf.command_migrate(Namespace(migrate_action="validate", **common))
+        return {
+            "common": common,
+            "plan": plan,
+            "checkpoint": checkpoint,
+            "route": route,
+            "checkpoint_bytes": checkpoint_bytes,
+            "route_bytes": route_bytes,
+        }
+
+    def cutover(self, fixture: dict[str, object]) -> dict:
+        common = fixture["common"]
+        plan = fixture["plan"]
+        assert isinstance(common, dict) and isinstance(plan, dict)
+        return gf.command_migrate(Namespace(
+            migrate_action="cutover",
+            confirm_sha=gf.sha256_bytes(gf.canonical_bytes(plan)),
+            **common,
+        ))
+
+    def assert_legacy_authority(self, root: Path, fixture: dict[str, object]) -> None:
+        checkpoint = fixture["checkpoint"]
+        route = fixture["route"]
+        assert isinstance(checkpoint, Path) and isinstance(route, Path)
+        self.assertFalse((root / ".codex-runtime").exists())
+        self.assertEqual(checkpoint.read_bytes(), fixture["checkpoint_bytes"])
+        self.assertEqual(route.read_bytes(), fixture["route_bytes"])
+
+    def assert_goalflow_authority(self, root: Path, fixture: dict[str, object]) -> None:
+        checkpoint = fixture["checkpoint"]
+        route = fixture["route"]
+        assert isinstance(checkpoint, Path) and isinstance(route, Path)
+        self.assertTrue((root / ".codex-runtime").is_dir())
+        self.assertEqual(json.loads(checkpoint.read_text())["status"], "revoked")
+        self.assertEqual(route.read_text(), '{"runtime":"goalflow"}\n')
+        self.assertEqual(gf.Runtime(root).load()["migration"]["status"], "active")
+
+    def test_staging_rejects_source_identity_drift_after_h1(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkpoint = root / "plan" / "orchestration" / "state.json"
+            route = root / "plan" / "routing.json"
+            checkpoint.parent.mkdir(parents=True)
+            route.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint.write_text('{"legacy":true}\n')
+            route.write_text('{"runtime":"legacy"}\n')
+            snapshot = [{"path": "plan/orchestration/state.json"}, {"path": "plan/routing.json"}]
+            _, h1 = gf.snapshot_observation(root, snapshot)
+            plan = {
+                "record_type": "goalflow_migration_plan", "migration_id": "m1",
+                "project_root_identity": gf.project_identity(root), "legacy_snapshot": snapshot,
+                "legacy_snapshot_sha256": h1, "legacy_checkpoint": snapshot[0]["path"],
+                "routing": [{"path": snapshot[1]["path"], "before_sha256": gf.sha256_file(route), "after_text": "new\n"}],
+            }
+            plan_path = root / "plan.json"; plan_path.write_bytes(gf.canonical_bytes(plan))
+            attestation = {"plan_sha256": gf.sha256_bytes(gf.canonical_bytes(plan)), "legacy_snapshot_sha256": h1}
+            attestation["attestation_sha256"] = gf.sha256_bytes(gf.canonical_bytes(attestation))
+            attestation_path = root / "attestation.json"; attestation_path.write_bytes(gf.canonical_bytes(attestation))
+            changed = False
+
+            def replace_after_h1(barrier: str) -> None:
+                nonlocal changed
+                if barrier == "stage_before_source_copy" and not changed:
+                    changed = True
+                    gf.atomic_write(checkpoint, checkpoint.read_bytes())
+
+            with patch.object(gf, "migration_fault", side_effect=replace_after_h1), self.assertRaisesRegex(gf.GoalFlowError, "drifted after H1"):
+                gf.command_migrate(Namespace(project_root=str(root), migrate_action="stage", plan=str(plan_path), attestation=str(attestation_path)))
+            self.assertEqual(checkpoint.read_text(), '{"legacy":true}\n')
+            self.assertFalse((root / ".codex-runtime").exists())
+
+    def test_validate_rejects_tampered_staged_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixture = self.migration_fixture(root)
+            staged = root / ".codex-runtime.tmp-m1" / "migration" / "legacy" / "plan" / "routing.json"
+            gf.atomic_write(staged, b"tampered\n")
+            common = fixture["common"]
+            assert isinstance(common, dict)
+            with self.assertRaisesRegex(gf.GoalFlowError, "does not match H1"):
+                gf.command_migrate(Namespace(migrate_action="validate", **common))
+            self.assert_legacy_authority(root, fixture)
+
+    def test_staging_rejects_symlink_substitution_after_h1(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixture = self.migration_fixture(root, stage=False)
+            checkpoint = fixture["checkpoint"]
+            common = fixture["common"]
+            assert isinstance(checkpoint, Path) and isinstance(common, dict)
+            alternate = checkpoint.parent / "alternate.json"
+            alternate.write_bytes(checkpoint.read_bytes())
+            substituted = False
+
+            def substitute(barrier: str) -> None:
+                nonlocal substituted
+                if barrier == "stage_before_source_copy" and not substituted:
+                    substituted = True
+                    checkpoint.unlink()
+                    checkpoint.symlink_to(alternate.name)
+
+            with patch.object(gf, "migration_fault", side_effect=substitute), self.assertRaisesRegex(gf.GoalFlowError, "migration source"):
+                gf.command_migrate(Namespace(migrate_action="stage", **common))
+            self.assertFalse((root / ".codex-runtime").exists())
+
+    def test_restore_before_h2_race_is_detected_by_identity_binding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixture = self.migration_fixture(root)
+            checkpoint = fixture["checkpoint"]
+            assert isinstance(checkpoint, Path)
+            raced = False
+
+            def replace_and_restore(barrier: str) -> None:
+                nonlocal raced
+                if barrier == "cutover_before_h2" and not raced:
+                    raced = True
+                    original = checkpoint.read_bytes()
+                    gf.atomic_write(checkpoint, b'{"transient":"replacement"}\n')
+                    gf.atomic_write(checkpoint, original)
+
+            with patch.object(gf, "migration_fault", side_effect=replace_and_restore), self.assertRaisesRegex(gf.GoalFlowError, "drift_before_commit"):
+                self.cutover(fixture)
+            self.assert_legacy_authority(root, fixture)
+
+    def test_every_post_h2_prepublication_failure_rolls_back_and_retries(self):
+        barriers = (
+            "cutover_after_h2",
+            "cutover_before_route_write",
+            "cutover_after_route_write",
+            "cutover_before_checkpoint_tombstone",
+            "cutover_after_checkpoint_tombstone",
+            "publication_before_rename",
+            "publication_after_rename",
+            "publication_after_validation",
+        )
+        for barrier in barriers:
+            with self.subTest(barrier=barrier), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                fixture = self.migration_fixture(root)
+
+                def inject(actual: str) -> None:
+                    if actual == barrier:
+                        raise RuntimeError(f"injected:{barrier}")
+
+                with patch.object(gf, "migration_fault", side_effect=inject), self.assertRaisesRegex(RuntimeError, f"injected:{barrier}"):
+                    self.cutover(fixture)
+                self.assert_legacy_authority(root, fixture)
+                self.assertEqual(self.cutover(fixture)["authority"], "goalflow")
+                self.assert_goalflow_authority(root, fixture)
+
+    def test_failure_after_durable_publication_is_single_authority_and_retry_idempotent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixture = self.migration_fixture(root)
+
+            def inject(actual: str) -> None:
+                if actual == "publication_after_fsync":
+                    raise RuntimeError("injected:publication_after_fsync")
+
+            with patch.object(gf, "migration_fault", side_effect=inject), self.assertRaisesRegex(gf.GoalFlowError, "committed durably"):
+                self.cutover(fixture)
+            self.assert_goalflow_authority(root, fixture)
+            retried = self.cutover(fixture)
+            self.assertTrue(retried["recovered"])
+            self.assert_goalflow_authority(root, fixture)
 
 
 if __name__ == "__main__":

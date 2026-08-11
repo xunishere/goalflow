@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
@@ -60,6 +61,12 @@ MAX_DOCTOR_ARTIFACT_ENTRIES = 5000
 MAX_DOCTOR_ARTIFACT_DIRECTORIES = 1000
 MAX_DOCTOR_HASH_BYTES = 256 * 1024 * 1024
 MAX_FINDINGS = 5000
+MAX_NEW_TASK_TITLE_BYTES = 512
+MAX_NEW_TASK_STEP_NAME_BYTES = 512
+MAX_NEW_TASK_SUMMARY_BYTES = 1200
+MAX_NEW_TASK_NOTE_BYTES = 600
+MAX_NEW_TASK_CONTROL_TEXT_BYTES = 600
+MAX_NEW_TASK_ARTIFACT_DESCRIPTION_BYTES = 512
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 LEGACY_AUTHORITY_PATHS = ("plan/orchestration/state.json",)
 RFC3339_RE = re.compile(
@@ -222,34 +229,174 @@ def read_json(path: Path) -> dict[str, Any]:
     return parse_json_object(read_bounded_bytes(path), path)
 
 
-def fsync_dir(path: Path) -> None:
-    try:
-        descriptor = os.open(path, os.O_RDONLY)
+def _secure_directory_flags() -> int:
+    if os.open not in getattr(os, "supports_dir_fd", set()):
+        raise GoalFlowTaskError("platform lacks secure dir_fd path traversal for task-store I/O")
+    required = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if not required:
+        raise GoalFlowTaskError("platform lacks no-follow directory descriptors for task-store I/O")
+    return os.O_RDONLY | getattr(os, "O_BINARY", 0) | required
+
+
+def _secure_file_flags() -> int:
+    if not getattr(os, "O_NOFOLLOW", 0):
+        raise GoalFlowTaskError("platform lacks no-follow file descriptors for task-store I/O")
+    return os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW
+
+
+def _close_descriptor(descriptor: int | None) -> None:
+    if descriptor is not None:
         try:
-            os.fsync(descriptor)
-        finally:
             os.close(descriptor)
-    except OSError:
-        # Directory fsync is unavailable on some Windows filesystems.
-        pass
+        except OSError:
+            pass
 
 
-def atomic_json(path: Path, value: dict[str, Any]) -> None:
+def open_secure_directory(path: Path) -> int:
+    """Pin an absolute directory after no-follow validation of every ancestor."""
+    absolute = path
+    if not absolute.is_absolute():
+        raise GoalFlowTaskError(f"task directory is not absolute: {path}")
+    if any(part in {"", ".", ".."} for part in absolute.parts[1:]):
+        raise GoalFlowTaskError(f"task directory contains unsafe path components: {path}")
+    # macOS publishes /var as a fixed compatibility alias for /private/var.
+    # Translate that known host alias without resolving any caller-provided task
+    # component; all resulting components are still opened with O_NOFOLLOW.
+    if sys.platform == "darwin" and absolute.parts[:2] == (absolute.anchor, "var"):
+        absolute = Path("/private").joinpath(*absolute.parts[1:])
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(absolute.anchor, _secure_directory_flags())
+        for part in absolute.parts[1:]:
+            next_descriptor = os.open(part, _secure_directory_flags(), dir_fd=descriptor)
+            _close_descriptor(descriptor)
+            descriptor = next_descriptor
+        observed = os.fstat(descriptor)
+        if not stat.S_ISDIR(observed.st_mode) or bool(getattr(observed, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+            raise GoalFlowTaskError(f"unsafe task-store directory: {path}")
+        return descriptor
+    except GoalFlowTaskError:
+        _close_descriptor(descriptor)
+        raise
+    except OSError as exc:
+        _close_descriptor(descriptor)
+        raise GoalFlowTaskError(f"cannot securely open task-store directory {path}: {exc}") from exc
+
+
+class SecureTaskDirectory(AbstractContextManager):
+    """A task-directory descriptor retained across lock, state, artifact, and backup I/O."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.descriptor: int | None = None
+
+    def __enter__(self) -> "SecureTaskDirectory":
+        self.descriptor = open_secure_directory(self.path)
+        return self
+
+    @property
+    def fd(self) -> int:
+        if self.descriptor is None:
+            raise GoalFlowTaskError("secure task directory is not open")
+        return self.descriptor
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        _close_descriptor(self.descriptor)
+        self.descriptor = None
+
+
+def _secure_read_file(directory_fd: int, name: str, *, max_bytes: int, label: str) -> bytes:
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(name, _secure_file_flags(), dir_fd=directory_fd)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or bool(getattr(before, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+            raise GoalFlowTaskError(f"{label} is not a regular non-reparse file")
+        if before.st_size > max_bytes:
+            raise GoalFlowTaskError(f"{label} exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise GoalFlowTaskError(f"{label} exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        if total != before.st_size or any(getattr(before, field) != getattr(after, field) for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns")):
+            raise GoalFlowTaskError(f"{label} changed while being read")
+        return b"".join(chunks)
+    except GoalFlowTaskError:
+        raise
+    except OSError as exc:
+        raise GoalFlowTaskError(f"cannot securely read {label}: {exc}") from exc
+    finally:
+        _close_descriptor(descriptor)
+
+
+def read_task_state(directory_fd: int, path: Path) -> dict[str, Any]:
+    return parse_json_object(_secure_read_file(directory_fd, "state.json", max_bytes=MAX_STATE_JSON_BYTES, label="state.json"), path)
+
+
+def _windows_directory_fsync_unsupported(exc: OSError) -> bool:
+    return os.name == "nt" and (getattr(exc, "winerror", None) in {1, 50} or exc.errno in {errno.EINVAL, errno.ENOTSUP})
+
+
+def fsync_dir(path: Path | None = None, *, directory_fd: int | None = None) -> None:
+    """Durably sync a directory; only documented Windows unsupported errors are tolerated."""
+    owned = False
+    if directory_fd is None:
+        if path is None:
+            raise GoalFlowTaskError("directory fsync requires a path or descriptor")
+        try:
+            directory_fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_DIRECTORY", 0))
+            owned = True
+        except OSError as exc:
+            raise GoalFlowTaskError(f"cannot open directory for fsync {path}: {exc}") from exc
+    try:
+        os.fsync(directory_fd)
+    except OSError as exc:
+        if not _windows_directory_fsync_unsupported(exc):
+            raise GoalFlowTaskError(f"cannot fsync directory {path or '<descriptor>'}: {exc}") from exc
+    finally:
+        if owned:
+            _close_descriptor(directory_fd)
+
+
+def atomic_json(path: Path, value: dict[str, Any], *, directory_fd: int | None = None) -> None:
     data = canonical_bytes(value)
     if len(data) > MAX_STATE_JSON_BYTES:
         raise GoalFlowTaskError(f"refusing JSON write above {MAX_STATE_JSON_BYTES} bytes: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    temporary_path = Path(temporary)
+    owned_directory = False
+    if directory_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        directory_fd = open_secure_directory(path.parent)
+        owned_directory = True
+    temporary = f".{path.name}.{uuid.uuid4().hex}.tmp"
+    descriptor: int | None = None
     try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600, dir_fd=directory_fd)
         with os.fdopen(descriptor, "wb") as handle:
+            descriptor = None
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-        fsync_dir(path.parent)
+        os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        fsync_dir(path.parent, directory_fd=directory_fd)
+    except OSError as exc:
+        raise GoalFlowTaskError(f"cannot atomically write JSON {path}: {exc}") from exc
     finally:
-        temporary_path.unlink(missing_ok=True)
+        _close_descriptor(descriptor)
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        if owned_directory:
+            _close_descriptor(directory_fd)
 
 
 def lock_owner_issues(owner: Any) -> list[str]:
@@ -267,20 +414,27 @@ def lock_owner_issues(owner: Any) -> list[str]:
 
 def release_owned_lock(path: Path, nonce: str) -> bool:
     """Remove a lock only when its bounded owner record still matches this process and nonce."""
-    owner_path = path / "owner.json"
+    lock_fd: int | None = None
     try:
-        owner = parse_json_object(read_bounded_bytes(owner_path, max_bytes=4096), owner_path)
-        if owner.get("pid") != os.getpid() or owner.get("nonce") != nonce or lock_owner_issues(owner):
-            return False
-        entries = list(path.iterdir())
-        if entries != [owner_path]:
-            return False
-        owner_path.unlink()
-        path.rmdir()
-        fsync_dir(path.parent)
-        return True
+        with SecureTaskDirectory(path.parent) as secured:
+            lock_fd = os.open(path.name, _secure_directory_flags(), dir_fd=secured.fd)
+            owner_path = path / "owner.json"
+            owner = parse_json_object(_secure_read_file(lock_fd, "owner.json", max_bytes=4096, label="lock owner"), owner_path)
+            if owner.get("pid") != os.getpid() or owner.get("nonce") != nonce or lock_owner_issues(owner):
+                return False
+            if os.listdir(lock_fd) != ["owner.json"]:
+                return False
+            os.unlink("owner.json", dir_fd=lock_fd)
+            fsync_dir(path, directory_fd=lock_fd)
+            _close_descriptor(lock_fd)
+            lock_fd = None
+            os.rmdir(path.name, dir_fd=secured.fd)
+            fsync_dir(path.parent, directory_fd=secured.fd)
+            return True
     except (GoalFlowTaskError, OSError):
         return False
+    finally:
+        _close_descriptor(lock_fd)
 
 
 def cleanup_active_locks() -> None:
@@ -307,43 +461,74 @@ def install_signal_handlers() -> None:
 class TaskLock(AbstractContextManager):
     """Exclusive mkdir lock. It has no lease and is never stolen based on age."""
 
-    def __init__(self, task_dir: Path, timeout: float = 2.0):
+    def __init__(self, task_dir: Path, timeout: float = 2.0, *, directory_fd: int | None = None):
         self.path = task_dir / ".state.lock"
         self.timeout = timeout
         self.nonce: str | None = None
+        self.directory_fd = directory_fd
+        self._owned_directory_fd: int | None = None
+        self.lock_fd: int | None = None
 
     def __enter__(self) -> "TaskLock":
+        if self.directory_fd is None:
+            self._owned_directory_fd = open_secure_directory(self.path.parent)
+            self.directory_fd = self._owned_directory_fd
         deadline = time.monotonic() + self.timeout
         while True:
-            if is_link_or_reparse(self.path):
-                raise GoalFlowTaskError(f"unsafe state lock link or reparse point: {self.path}")
             try:
-                self.path.mkdir(parents=False)
+                os.mkdir(".state.lock", dir_fd=self.directory_fd)
                 break
             except FileExistsError:
-                if is_link_or_reparse(self.path):
-                    raise GoalFlowTaskError(f"unsafe state lock link or reparse point: {self.path}")
+                try:
+                    held = os.open(".state.lock", _secure_directory_flags(), dir_fd=self.directory_fd)
+                except OSError as exc:
+                    raise GoalFlowTaskError(f"unsafe state lock link or reparse point: {self.path}: {exc}") from exc
+                _close_descriptor(held)
                 if time.monotonic() >= deadline:
                     raise GoalFlowTaskError(f"state lock is held; reconcile explicitly: {self.path}")
                 time.sleep(0.05)
         self.nonce = uuid.uuid4().hex
         owner = {"pid": os.getpid(), "created_at": now_iso(), "nonce": self.nonce}
         try:
-            atomic_json(self.path / "owner.json", owner)
+            self.lock_fd = os.open(".state.lock", _secure_directory_flags(), dir_fd=self.directory_fd)
+            atomic_json(self.path / "owner.json", owner, directory_fd=self.lock_fd)
             _ACTIVE_LOCKS[self.path] = self.nonce
         except Exception:
-            (self.path / "owner.json").unlink(missing_ok=True)
+            lock_fd = self.lock_fd
             try:
-                self.path.rmdir()
+                if lock_fd is not None:
+                    os.unlink("owner.json", dir_fd=lock_fd)
             except OSError:
                 pass
+            _close_descriptor(lock_fd)
+            self.lock_fd = None
+            try:
+                os.rmdir(".state.lock", dir_fd=self.directory_fd)
+            except OSError:
+                pass
+            _close_descriptor(self._owned_directory_fd)
+            self._owned_directory_fd = None
             raise
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         if self.nonce is not None:
-            release_owned_lock(self.path, self.nonce)
+            try:
+                owner = parse_json_object(_secure_read_file(self.lock_fd, "owner.json", max_bytes=4096, label="lock owner"), self.path / "owner.json") if self.lock_fd is not None else None
+                if owner and owner.get("pid") == os.getpid() and owner.get("nonce") == self.nonce and not lock_owner_issues(owner):
+                    os.unlink("owner.json", dir_fd=self.lock_fd)
+                    fsync_dir(self.path, directory_fd=self.lock_fd)
+                    _close_descriptor(self.lock_fd)
+                    self.lock_fd = None
+                    os.rmdir(".state.lock", dir_fd=self.directory_fd)
+                    fsync_dir(self.path.parent, directory_fd=self.directory_fd)
+            except (GoalFlowTaskError, OSError):
+                pass
             _ACTIVE_LOCKS.pop(self.path, None)
+        _close_descriptor(self.lock_fd)
+        self.lock_fd = None
+        _close_descriptor(self._owned_directory_fd)
+        self._owned_directory_fd = None
 
 
 def require_id(value: str, label: str = "id") -> str:
@@ -500,6 +685,26 @@ def valid_codex_runtime(project: Path) -> tuple[bool, str]:
             for item in paths:
                 if not isinstance(item, dict) or set(item) != {"path", "sha256"} or not isinstance(item.get("path"), str) or utf8_length(item["path"]) > MAX_PATH_LENGTH or re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256"))) is None:
                     return False, "runtime migration path verification failed"
+            normalized_bindings: list[tuple[str, str]] = []
+            for relative, expected in ((item["path"], item["sha256"]) for item in paths):
+                try:
+                    normalized = PurePosixPath(relative)
+                    if normalized.is_absolute() or not normalized.parts or any(part in {"", ".", ".."} for part in normalized.parts) or normalized.as_posix() != relative:
+                        return False, "runtime migration binding contains unsafe paths"
+                except GoalFlowTaskError:
+                    return False, "runtime migration binding is missing or unsafe"
+                normalized_bindings.append((relative, expected))
+            bound_paths = [relative for relative, _ in normalized_bindings]
+            if len(set(bound_paths)) != len(bound_paths):
+                return False, "runtime migration binding contains duplicate paths"
+            if len({relative.casefold() for relative, _ in normalized_bindings}) != len(normalized_bindings):
+                return False, "runtime migration binding contains case-fold alias paths"
+            for relative, expected in normalized_bindings:
+                try:
+                    if secure_regular_file_sha256(project, relative) != expected:
+                        return False, "runtime migration binding is missing or drifted"
+                except GoalFlowTaskError:
+                    return False, "runtime migration binding is missing or unsafe"
         legacy = recognized_legacy_authorities(project)
         if legacy:
             if migration["status"] not in {"active", "incident"} or not isinstance(binding, dict):
@@ -704,6 +909,16 @@ def text_issue(value: Any, label: str, *, nonempty: bool = False, maximum: int =
     if length > maximum:
         return f"{label} exceeds {maximum} UTF-8 bytes"
     return None
+
+
+def require_new_context_line(value: Any, label: str, *, maximum: int, nonempty: bool = False) -> str:
+    """Validate new parent-facing task text without invalidating older schema-v2 records."""
+    issue = text_issue(value, label, nonempty=nonempty, maximum=maximum)
+    if issue:
+        raise GoalFlowTaskError(issue)
+    if "\n" in value or "\r" in value:
+        raise GoalFlowTaskError(f"{label} must be single-line; store detailed text as a task artifact")
+    return value
 
 
 def extension_issues(value: Any, label: str) -> list[str]:
@@ -959,8 +1174,7 @@ def state_issues(state: dict[str, Any], directory: Path | None = None) -> list[s
 
 
 def make_step(step_id: str, name: str) -> dict[str, Any]:
-    if not isinstance(name, str) or not name.strip():
-        raise GoalFlowTaskError("step name must be non-empty")
+    require_new_context_line(name, "step name", maximum=MAX_NEW_TASK_STEP_NAME_BYTES, nonempty=True)
     return {
         "id": require_id(step_id, "step id"), "name": name, "status": "pending", "note": "",
         "started_at": None, "completed_at": None, "extensions": {},
@@ -1039,8 +1253,8 @@ def all_task_dirs(root: Path) -> list[Path]:
     return safe
 
 
-def load_valid(task_directory: Path) -> dict[str, Any]:
-    state = read_json(safe_state_path(task_directory))
+def load_valid(task_directory: Path, *, directory_fd: int | None = None) -> dict[str, Any]:
+    state = read_task_state(directory_fd, task_directory / "state.json") if directory_fd is not None else read_json(safe_state_path(task_directory))
     issues = state_issues(state, task_directory)
     if issues:
         raise GoalFlowTaskError("state schema errors: " + "; ".join(issues))
@@ -1048,24 +1262,23 @@ def load_valid(task_directory: Path) -> dict[str, Any]:
 
 
 def write_mutation(task_directory: Path, mutate: Any, operation: str) -> dict[str, Any]:
-    safe_state_path(task_directory)
-    with TaskLock(task_directory):
-        state_path = safe_state_path(task_directory)
-        state = load_valid(task_directory)
-        if state["status"] in TERMINAL_TASK_STATUSES:
-            raise GoalFlowTaskError(f"cannot {operation} terminal task in status {state['status']}")
-        mutate(state)
-        state["updated_at"] = now_iso()
-        issues = state_issues(state, task_directory)
-        if issues:
-            raise GoalFlowTaskError("refusing invalid mutation: " + "; ".join(issues))
-        atomic_json(state_path, state)
-        return state
+    with SecureTaskDirectory(task_directory) as secured:
+        _secure_read_file(secured.fd, "state.json", max_bytes=MAX_STATE_JSON_BYTES, label="state.json")
+        with TaskLock(task_directory, directory_fd=secured.fd):
+            state = load_valid(task_directory, directory_fd=secured.fd)
+            if state["status"] in TERMINAL_TASK_STATUSES:
+                raise GoalFlowTaskError(f"cannot {operation} terminal task in status {state['status']}")
+            mutate(state)
+            state["updated_at"] = now_iso()
+            issues = state_issues(state, task_directory)
+            if issues:
+                raise GoalFlowTaskError("refusing invalid mutation: " + "; ".join(issues))
+            atomic_json(task_directory / "state.json", state, directory_fd=secured.fd)
+            return state
 
 
 def command_init(args: argparse.Namespace, root: Path, source: str) -> dict[str, Any]:
-    if not args.title.strip():
-        raise GoalFlowTaskError("title must be non-empty")
+    require_new_context_line(args.title, "title", maximum=MAX_NEW_TASK_TITLE_BYTES, nonempty=True)
     directory = task_dir(root, args.task_id)
     if directory.exists() and any(directory.iterdir()):
         raise GoalFlowTaskError(f"task directory is not empty: {directory}")
@@ -1079,15 +1292,21 @@ def command_init(args: argparse.Namespace, root: Path, source: str) -> dict[str,
     issues = state_issues(state, directory)
     if issues:
         raise GoalFlowTaskError("refusing invalid initial state: " + "; ".join(issues))
-    with TaskLock(directory):
-        state_path = safe_state_path(directory, required=False)
-        if state_path.exists():
-            raise GoalFlowTaskError(f"task already exists: {args.task_id}")
-        artifacts_directory = directory / "artifacts"
-        if is_link_or_reparse(artifacts_directory):
-            raise GoalFlowTaskError(f"unsafe artifacts link or reparse point: {artifacts_directory}")
-        artifacts_directory.mkdir(exist_ok=True)
-        atomic_json(state_path, state)
+    with SecureTaskDirectory(directory) as secured:
+        with TaskLock(directory, directory_fd=secured.fd):
+            try:
+                existing = os.open("state.json", _secure_file_flags(), dir_fd=secured.fd)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None:
+                _close_descriptor(existing)
+                raise GoalFlowTaskError(f"task already exists: {args.task_id}")
+            try:
+                os.mkdir("artifacts", dir_fd=secured.fd)
+            except FileExistsError:
+                artifacts_fd = os.open("artifacts", _secure_directory_flags(), dir_fd=secured.fd)
+                _close_descriptor(artifacts_fd)
+            atomic_json(directory / "state.json", state, directory_fd=secured.fd)
     return {"status": "initialized", "task_id": args.task_id, "state": str(directory / "state.json")}
 
 
@@ -1101,6 +1320,14 @@ def command_heartbeat(args: argparse.Namespace, root: Path) -> dict[str, Any]:
 def command_update(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     directory = task_dir(root, args.task_id)
     old_status: str | None = None
+    if args.summary is not None:
+        require_new_context_line(args.summary, "summary", maximum=MAX_NEW_TASK_SUMMARY_BYTES)
+    if args.reason is not None:
+        require_new_context_line(args.reason, "reason", maximum=MAX_NEW_TASK_CONTROL_TEXT_BYTES, nonempty=True)
+    if args.next_action is not None:
+        require_new_context_line(args.next_action, "next action", maximum=MAX_NEW_TASK_CONTROL_TEXT_BYTES, nonempty=True)
+    if args.error_code is not None:
+        require_new_context_line(args.error_code, "error code", maximum=128, nonempty=True)
 
     def mutate(state: dict[str, Any]) -> None:
         nonlocal old_status
@@ -1138,6 +1365,8 @@ def command_update(args: argparse.Namespace, root: Path) -> dict[str, Any]:
 
 def command_step(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     directory = task_dir(root, args.task_id)
+    if args.note is not None:
+        require_new_context_line(args.note, "step note", maximum=MAX_NEW_TASK_NOTE_BYTES)
 
     def mutate(state: dict[str, Any]) -> None:
         matches = [step for step in state["steps"] if step["id"] == args.step_id]
@@ -1169,26 +1398,33 @@ def command_step(args: argparse.Namespace, root: Path) -> dict[str, Any]:
 
 def command_artifact(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     directory = task_dir(root, args.task_id)
-    normalized, path = safe_artifact_path(directory, args.path)
+    normalized, candidate = normalized_artifact_path(args.path)
+    require_new_context_line(args.description, "artifact description", maximum=MAX_NEW_TASK_ARTIFACT_DESCRIPTION_BYTES)
 
     def mutate(state: dict[str, Any]) -> None:
-        safe_artifact_path(directory, args.path)
-        if not path.is_file() or is_link_or_reparse(path):
-            raise GoalFlowTaskError(f"artifact must be an existing regular non-link file: {normalized}")
         if any(item["path"] == normalized for item in state["artifacts"]):
             raise GoalFlowTaskError(f"artifact already registered: {normalized}")
         if len(state["artifacts"]) >= MAX_ARTIFACTS:
             raise GoalFlowTaskError(f"artifact count limit reached: {MAX_ARTIFACTS}")
-        size = path.stat().st_size
-        if size > MAX_ARTIFACT_FILE_BYTES:
-            raise GoalFlowTaskError(f"artifact exceeds {MAX_ARTIFACT_FILE_BYTES} bytes: {normalized}")
+        with SecureTaskDirectory(directory) as secured:
+            artifact_fd = secured.fd
+            opened: list[int] = []
+            try:
+                for part in candidate.parts[:-1]:
+                    artifact_fd = os.open(part, _secure_directory_flags(), dir_fd=artifact_fd)
+                    opened.append(artifact_fd)
+                data = _secure_read_file(artifact_fd, candidate.parts[-1], max_bytes=MAX_ARTIFACT_FILE_BYTES, label=f"artifact {normalized}")
+            finally:
+                for descriptor in reversed(opened):
+                    _close_descriptor(descriptor)
+        size, digest = len(data), hashlib.sha256(data).hexdigest()
         state["artifacts"].append({
             "path": normalized,
             "kind": args.kind,
             "description": args.description,
             "registered_at": now_iso(),
             "size_bytes": size,
-            "sha256": file_digest(path),
+            "sha256": digest,
             "extensions": {},
         })
         state["heartbeat_at"] = now_iso()
@@ -1604,18 +1840,43 @@ def migrate_state(old: dict[str, Any], directory: Path, root: Path) -> tuple[dic
     return migrated, changes
 
 
-def durable_backup(source: Path, destination: Path) -> None:
+def durable_backup(source: Path, destination: Path, *, directory_fd: int | None = None) -> None:
     """Copy a backup and make its contents durable before state replacement."""
+    owned_directory = False
+    if directory_fd is None:
+        if source.parent != destination.parent:
+            raise GoalFlowTaskError("backup source and destination must share a directory")
+        directory_fd = open_secure_directory(source.parent)
+        owned_directory = True
+    source_fd: int | None = None
+    destination_fd: int | None = None
     try:
-        with source.open("rb") as source_handle, destination.open("xb") as backup_handle:
-            shutil.copyfileobj(source_handle, backup_handle)
-            backup_handle.flush()
-            os.fsync(backup_handle.fileno())
-        shutil.copystat(source, destination)
-        fsync_dir(destination.parent)
+        source_fd = os.open(source.name, _secure_file_flags(), dir_fd=directory_fd)
+        observed = os.fstat(source_fd)
+        if not stat.S_ISREG(observed.st_mode) or bool(getattr(observed, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+            raise GoalFlowTaskError("backup source is not a regular non-reparse file")
+        destination_fd = os.open(destination.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), observed.st_mode & 0o777, dir_fd=directory_fd)
+        while True:
+            chunk = os.read(source_fd, 1024 * 1024)
+            if not chunk:
+                break
+            os.write(destination_fd, chunk)
+        after = os.fstat(source_fd)
+        if any(getattr(observed, field) != getattr(after, field) for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns")):
+            raise GoalFlowTaskError("backup source changed while being copied")
+        os.fsync(destination_fd)
+        fsync_dir(destination.parent, directory_fd=directory_fd)
     except Exception:
-        destination.unlink(missing_ok=True)
+        try:
+            os.unlink(destination.name, dir_fd=directory_fd)
+        except OSError:
+            pass
         raise
+    finally:
+        _close_descriptor(source_fd)
+        _close_descriptor(destination_fd)
+        if owned_directory:
+            _close_descriptor(directory_fd)
 
 
 def command_migrate(args: argparse.Namespace, root: Path, source: str) -> dict[str, Any]:
@@ -1624,10 +1885,14 @@ def command_migrate(args: argparse.Namespace, root: Path, source: str) -> dict[s
     backup_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     for directory in directories:
         state_path = safe_state_path(directory, required=False)
-        if not state_path.is_file():
-            results.append({"task_dir": directory.name, "status": "skipped", "reason": "missing state.json"})
-            continue
-        old_bytes = read_bounded_bytes(state_path)
+        try:
+            with SecureTaskDirectory(directory) as secured:
+                old_bytes = _secure_read_file(secured.fd, "state.json", max_bytes=MAX_STATE_JSON_BYTES, label="state.json")
+        except GoalFlowTaskError as exc:
+            if "cannot securely read state.json" in str(exc):
+                results.append({"task_dir": directory.name, "status": "skipped", "reason": "missing state.json"})
+                continue
+            raise
         old = parse_json_object(old_bytes, state_path)
         if not state_issues(old, directory):
             results.append({"task_dir": directory.name, "status": "unchanged", "changes": []})
@@ -1643,16 +1908,21 @@ def command_migrate(args: argparse.Namespace, root: Path, source: str) -> dict[s
         if not args.apply:
             results.append({"task_dir": directory.name, "status": "dry_run", "changes": changes})
             continue
-        with TaskLock(directory):
-            state_path = safe_state_path(directory)
-            current_bytes = read_bounded_bytes(state_path)
-            if current_bytes != old_bytes:
-                raise GoalFlowTaskError(f"state bytes changed during migration: {directory.name}")
-            backup = directory / f"state.json.bak-{backup_stamp}"
-            if backup.exists():
-                backup = directory / f"state.json.bak-{backup_stamp}-{uuid.uuid4().hex[:8]}"
-            durable_backup(state_path, backup)
-            atomic_json(state_path, migrated)
+        with SecureTaskDirectory(directory) as secured:
+            with TaskLock(directory, directory_fd=secured.fd):
+                current_bytes = _secure_read_file(secured.fd, "state.json", max_bytes=MAX_STATE_JSON_BYTES, label="state.json")
+                if current_bytes != old_bytes:
+                    raise GoalFlowTaskError(f"state bytes changed during migration: {directory.name}")
+                backup = directory / f"state.json.bak-{backup_stamp}"
+                try:
+                    exists = os.open(backup.name, _secure_file_flags(), dir_fd=secured.fd)
+                except FileNotFoundError:
+                    exists = None
+                if exists is not None:
+                    _close_descriptor(exists)
+                    backup = directory / f"state.json.bak-{backup_stamp}-{uuid.uuid4().hex[:8]}"
+                durable_backup(directory / "state.json", backup, directory_fd=secured.fd)
+                atomic_json(directory / "state.json", migrated, directory_fd=secured.fd)
         results.append({"task_dir": directory.name, "status": "migrated", "changes": changes, "backup": backup.name})
     return {
         "mode": "apply" if args.apply else "dry-run", "task_root": str(root),

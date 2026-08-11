@@ -48,7 +48,20 @@
       }
     },
     "forbidden": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
-    "context_exception": {"type": ["object", "null"]}
+    "context_exception": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["declared_context_exception", "goalflow_run_telemetry"],
+          "properties": {
+            "declared_context_exception": {"type": "null"},
+            "goalflow_run_telemetry": {"type": "object"}
+          }
+        }
+      ]
+    }
   },
   "$defs": {
     "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
