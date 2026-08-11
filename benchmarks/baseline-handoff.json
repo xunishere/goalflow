@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "record_type": "goalflow_efficiency_baseline",
+  "baseline_id": "controlled-handoff-2026-08-05",
+  "source": {
+    "document": "GPTPRO_REVIEW_PROMPT.md",
+    "section": "The real Run efficiency case",
+    "scope": "Four isolated child contexts used to prepare, review, revise, and validate the handoff package",
+    "limitations": [
+      "This is controlled historical handoff evidence, not a rerun by the benchmark harness.",
+      "The four semantic byte counts are not one parent context and are not token counts.",
+      "Exact end-to-end elapsed time and control-record bytes were not persisted.",
+      "The repeated-source value follows the handoff's aggregate attribution definition and is not the candidate gate's deduplicated excess-byte definition."
+    ]
+  },
+  "definitions": {
+    "measured": "Directly counted in controlled manifests or by the local benchmark clock.",
+    "declared": "Stated by the controlled handoff or fixture; not independently remeasured here.",
+    "derived": "Computed from controlled values using the named formula.",
+    "unavailable": "Not present in controlled evidence and intentionally not inferred.",
+    "candidate_semantic_repeated_bytes": "Sum of input occurrences after the first occurrence of each content digest.",
+    "handoff_semantic_repeated_bytes": "166638 bytes attributed to goalflow.py in each of four isolated Run manifests, as stated by the controlled prompt.",
+    "erroneously_included_git_metadata_entry_count": "Count of .git metadata entries erroneously included in the controlled prior packaging failure."
+  },
+  "metrics": {
+    "run_count": {"value": 4, "provenance": "declared"},
+    "elapsed_ns": {"value": null, "provenance": "unavailable"},
+    "semantic_total_bytes": {"value": 895396, "provenance": "measured"},
+    "semantic_unique_bytes": {"value": null, "provenance": "unavailable"},
+    "semantic_repeated_bytes": {"value": 666552, "provenance": "derived"},
+    "control_record_bytes": {"value": null, "provenance": "unavailable"},
+    "manifest_file_count": {"value": null, "provenance": "unavailable"},
+    "erroneously_included_git_metadata_entry_count": {"value": 213, "provenance": "declared"},
+    "compact_recovery_bytes": {"value": null, "provenance": "unavailable"},
+    "model_assignments": {"value": ["Terra/medium", "Sol/high", "Terra/medium", "Terra/high"], "provenance": "declared"},
+    "validation_strength": {"value": "independent", "provenance": "declared"}
+  },
+  "non_claims": {
+    "live_model_quality": {"value": null, "provenance": "unavailable"},
+    "live_quota": {"value": null, "provenance": "unavailable"},
+    "live_cost": {"value": null, "provenance": "unavailable"},
+    "token_usage": {"value": null, "provenance": "unavailable"},
+    "service_latency": {"value": null, "provenance": "unavailable"}
+  }
+}

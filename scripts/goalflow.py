@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
@@ -29,6 +30,9 @@ ASSURANCE_GOAL_FORMAT_VERSION = 2
 COMPATIBILITY_FORMAT_LABEL = "legacy-v1"
 MAX_JSON_BYTES = 262_144
 MAX_RESULT_BYTES = 16_384
+MAX_RECOVERY_BYTES = 8_192
+MAX_OUTPUT_PAGE_BYTES = 32_768
+MAX_VIEW_ENTRIES = 256
 MAX_SINGLE_SCOPED_FILE_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_SNAPSHOT_BYTES = 64 * 1024 * 1024
 MAX_VALIDATION_EVIDENCE_BYTES = 32 * 1024 * 1024
@@ -38,6 +42,32 @@ MAX_VALIDATION_ARG_BYTES = 4096
 MAX_VALIDATION_SECONDS = 60
 MAX_SAFE_PATH_LENGTH = 4096
 MAX_TEXT_FIELD_LENGTH = 4096
+MAX_RUN_TELEMETRY_BYTES = 4096
+MAX_RECOVERY_OBJECTIVE_BYTES = 512
+DEFAULT_RESULT_PROFILE = "control"
+RESULT_PROJECTION_LIMITS = {
+    "control": {
+        "max_bytes": 2_048, "summary_chars": 640, "detail_chars": 320,
+        "next_step_chars": 200, "text_chars": 1_200, "findings": 3,
+        "artifacts": 5, "blockers": 2, "checks": 8,
+    },
+    "decision": {
+        "max_bytes": 8_192, "summary_chars": 1_200, "detail_chars": 600,
+        "next_step_chars": 500, "text_chars": 6_000, "findings": 12,
+        "artifacts": 12, "blockers": 5, "checks": 30,
+    },
+    "evidence": {
+        "max_bytes": MAX_RESULT_BYTES, "summary_chars": 1_200, "detail_chars": 600,
+        "next_step_chars": 500, "text_chars": 12_000, "findings": 24,
+        "artifacts": 20, "blockers": 8, "checks": 60,
+    },
+}
+FORBIDDEN_PARENT_RESULT_MARKERS = (
+    "data:", "blob:", "base64,", "```", "~~~", "<img", "<image", "<picture", "<svg", "![",
+)
+LONG_ENCODED_RESULT_TOKEN_RE = re.compile(
+    r"(?:[A-Za-z0-9+/_-]{256,}|[A-Za-z0-9+/_-]{255,}=|[A-Za-z0-9+/_-]{254,}==)"
+)
 ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 WINDOWS_DEVICE_BASENAMES = ("CON", "PRN", "AUX", "NUL")
 
@@ -73,7 +103,18 @@ FINDING_STATUSES = {"open", "resolved", "accepted_risk"}
 IDENTITY_ASSERTIONS = {"self_attested_unverified"}
 VALIDATION_METHODS = {"tool_executed", "self_attested"}
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+INPUT_REFERENCE_RECORD_TYPE = "goalflow_input_reference"
+INPUT_BINDING_RECORD_TYPE = "goalflow_input_binding"
+RUN_TELEMETRY_RECORD_TYPE = "goalflow_run_telemetry"
+TELEMETRY_ENVELOPE_KEY = "goalflow_run_telemetry"
+TELEMETRY_DECLARED_CONTEXT_KEY = "declared_context_exception"
+TELEMETRY_PROVENANCE = {"measured", "declared", "unavailable"}
+TELEMETRY_FORBIDDEN_KEYS = {
+    "secret", "secrets", "prompt", "prompts", "reasoning", "transcript",
+    "stdout", "stderr", "raw_log", "raw_logs", "full_diff", "full_diffs",
+}
 FORBIDDEN_VALIDATION_EXECUTABLES = {"sh", "bash", "dash", "zsh", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+LEGACY_AUTHORITY_PATHS = ("plan/orchestration/state.json",)
 
 MIGRATION_WRITE_CLASSES = (
     "checkpoint", "control_mutex", "repository_writer_lock", "routing",
@@ -99,6 +140,20 @@ class GoalFlowError(RuntimeError):
 
 def canonical_bytes(value: Any) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def bounded_view(value: dict[str, Any], *, label: str, maximum: int = MAX_RECOVERY_BYTES) -> dict[str, Any]:
+    if len(canonical_bytes(value)) > maximum:
+        raise GoalFlowError(f"{label} exceeds {maximum} bytes")
+    return value
+
+
+def bounded_text(value: Any, maximum_bytes: int) -> str:
+    text = str(value)
+    data = text.encode("utf-8")
+    if len(data) <= maximum_bytes:
+        return text
+    return data[: maximum_bytes - 3].decode("utf-8", errors="ignore") + "..."
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -155,6 +210,78 @@ def secure_path_components(root: Path, target: Path, *, allow_missing: bool = Fa
     return target
 
 
+def recognized_legacy_authorities(root: Path) -> list[str]:
+    """Return exact recognized legacy checkpoints, rejecting unsafe aliases even when broken."""
+    recognized: list[str] = []
+    for relative in LEGACY_AUTHORITY_PATHS:
+        target = root / PurePosixPath(relative)
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            secure_path_components(root, target, allow_missing=True)
+            continue
+        secure_path_components(root, target, expect_directory=False)
+        recognized.append(relative)
+    return recognized
+
+
+def require_no_legacy_authority(root: Path) -> None:
+    legacy = recognized_legacy_authorities(root)
+    if legacy:
+        raise GoalFlowError(
+            f"recognized legacy authority exists at {legacy}; use an explicit bounded GoalFlow migration instead of init"
+        )
+
+
+def secure_bound_file_digest(root: Path, raw: str) -> str:
+    """Hash one bound regular file through no-follow directory/file handles where supported."""
+    relative = safe_relative(raw)
+    root_real = root.resolve(strict=True)
+    parts = PurePosixPath(relative).parts
+    directory_descriptors: list[int] = []
+    descriptor: int | None = None
+    try:
+        directory_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if os.open not in getattr(os, "supports_dir_fd", set()):
+            raise GoalFlowError("platform lacks secure dir_fd path traversal for authority binding verification")
+        current = os.open(root_real, directory_flags)
+        directory_descriptors.append(current)
+        for part in parts[:-1]:
+            current = os.open(part, directory_flags, dir_fd=current)
+            observed = os.fstat(current)
+            if not stat.S_ISDIR(observed.st_mode) or is_reparse_stat(observed):
+                raise GoalFlowError(f"bound path ancestor is not a regular directory: {raw}")
+            directory_descriptors.append(current)
+        descriptor = os.open(parts[-1], file_flags, dir_fd=current)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or is_reparse_stat(before):
+            raise GoalFlowError(f"bound path is not a regular non-reparse file: {raw}")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        if total != before.st_size or not same_file_observation(before, after):
+            raise GoalFlowError(f"bound file changed while being observed: {raw}")
+        return digest.hexdigest()
+    except GoalFlowError:
+        raise
+    except OSError as exc:
+        raise GoalFlowError(f"unable to securely hash bound path {raw}: {exc}") from exc
+    finally:
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        for directory_descriptor in reversed(directory_descriptors):
+            with contextlib.suppress(OSError):
+                os.close(directory_descriptor)
+
+
 def secure_file_observation(root: Path, raw: str, *, max_bytes: int = MAX_SINGLE_SCOPED_FILE_BYTES) -> dict[str, Any]:
     """Hash a contained regular file through one handle and fail closed on aliases/reparse/TOCTOU signals."""
     relative = enforce_scoped_path_policy(raw)
@@ -198,6 +325,73 @@ def secure_file_observation(root: Path, raw: str, *, max_bytes: int = MAX_SINGLE
     finally:
         os.close(descriptor)
     return {"path": relative, "sha256": digest.hexdigest(), "bytes": total}
+
+
+def secure_migration_read(root: Path, raw: str, *, max_bytes: int = MAX_SINGLE_SCOPED_FILE_BYTES) -> tuple[dict[str, Any], bytes]:
+    """Read one migration source through no-follow dir/file descriptors and bind file identity."""
+    relative = enforce_scoped_path_policy(raw)
+    root_real = root.resolve(strict=True)
+    root_stat = os.lstat(root)
+    if stat.S_ISLNK(root_stat.st_mode) or is_reparse_stat(root_stat) or not stat.S_ISDIR(root_stat.st_mode):
+        raise GoalFlowError(f"migration root must be a non-reparse directory: {root}")
+    parts = PurePosixPath(relative).parts
+    directory_descriptors: list[int] = []
+    descriptor: int | None = None
+    try:
+        directory_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if os.open not in getattr(os, "supports_dir_fd", set()) or os.listdir not in getattr(os, "supports_fd", set()):
+            raise GoalFlowError("platform lacks secure descriptor traversal for migration")
+        current = os.open(root_real, directory_flags)
+        directory_descriptors.append(current)
+        for index, part in enumerate(parts):
+            aliases = [name for name in os.listdir(current) if name.casefold() == part.casefold()]
+            if aliases != [part]:
+                raise GoalFlowError(f"migration path is missing or has a case alias: {relative}")
+            if index < len(parts) - 1:
+                current = os.open(part, directory_flags, dir_fd=current)
+                observed_directory = os.fstat(current)
+                if not stat.S_ISDIR(observed_directory.st_mode) or is_reparse_stat(observed_directory):
+                    raise GoalFlowError(f"migration path ancestor is not a regular directory: {relative}")
+                directory_descriptors.append(current)
+            else:
+                descriptor = os.open(part, file_flags, dir_fd=current)
+        if descriptor is None:
+            raise GoalFlowError("migration source path is empty")
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or is_reparse_stat(before) or before.st_size > max_bytes:
+            raise GoalFlowError(f"migration source is not regular or exceeds {max_bytes} bytes: {relative}")
+        data = bytearray()
+        while True:
+            chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > max_bytes:
+                raise GoalFlowError(f"migration source exceeds {max_bytes} bytes: {relative}")
+        after = os.fstat(descriptor)
+        if len(data) != before.st_size or not same_file_observation(before, after):
+            raise GoalFlowError(f"migration source changed while being read: {relative}")
+        payload = bytes(data)
+        return ({
+            "path": relative,
+            "sha256": sha256_bytes(payload),
+            "bytes": len(payload),
+            "device": before.st_dev,
+            "inode": before.st_ino,
+            "mtime_ns": before.st_mtime_ns,
+        }, payload)
+    except GoalFlowError:
+        raise
+    except OSError as exc:
+        raise GoalFlowError(f"unable to securely read migration source {relative}: {exc}") from exc
+    finally:
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        for directory_descriptor in reversed(directory_descriptors):
+            with contextlib.suppress(OSError):
+                os.close(directory_descriptor)
 
 
 def secure_read_json(root: Path, raw: str, *, max_bytes: int = MAX_JSON_BYTES) -> tuple[dict[str, Any], str]:
@@ -412,7 +606,91 @@ def targets_digest(targets: list[str]) -> str:
     return sha256_bytes(canonical_bytes(normalize_targets(targets)))
 
 
-def validate_manifest(value: dict[str, Any]) -> None:
+def validate_input_binding(value: Any) -> None:
+    required = {"schema_version", "record_type", "ref", "sha256", "reuse"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise GoalFlowError("manifest input binding is malformed")
+    if value.get("schema_version") != 1 or value.get("record_type") != INPUT_BINDING_RECORD_TYPE:
+        raise GoalFlowError("unsupported manifest input binding schema")
+    digest = value.get("sha256")
+    if not isinstance(digest, str) or not HASH_RE.fullmatch(digest) or value.get("ref") != f"objects/sha256/{digest}.json":
+        raise GoalFlowError("manifest input binding reference/digest mismatch")
+    if value.get("reuse") not in {"created", "reused"}:
+        raise GoalFlowError("manifest input binding provenance is invalid")
+
+
+def validate_input_reference(value: Any) -> None:
+    required = {"schema_version", "record_type", "project_root_identity", "path", "sha256", "bytes"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise GoalFlowError("content-addressed input reference is malformed")
+    if value.get("schema_version") != 1 or value.get("record_type") != INPUT_REFERENCE_RECORD_TYPE:
+        raise GoalFlowError("unsupported content-addressed input reference schema")
+    if not isinstance(value.get("project_root_identity"), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value["project_root_identity"]):
+        raise GoalFlowError("input reference project identity is invalid")
+    enforce_scoped_path_policy(value.get("path", ""))
+    if not isinstance(value.get("sha256"), str) or not HASH_RE.fullmatch(value["sha256"]):
+        raise GoalFlowError("input reference content digest is invalid")
+    if not isinstance(value.get("bytes"), int) or isinstance(value["bytes"], bool) or value["bytes"] < 0:
+        raise GoalFlowError("input reference byte count is invalid")
+
+
+def telemetry_metric(value: Any, provenance: str) -> dict[str, Any]:
+    if provenance not in TELEMETRY_PROVENANCE:
+        raise GoalFlowError("invalid telemetry provenance")
+    return {"value": value, "provenance": provenance}
+
+
+def validate_run_telemetry(value: Any) -> None:
+    required = {"schema_version", "record_type", "metrics"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise GoalFlowError("Run telemetry is malformed")
+    if value.get("schema_version") != 1 or value.get("record_type") != RUN_TELEMETRY_RECORD_TYPE:
+        raise GoalFlowError("unsupported Run telemetry schema")
+    metrics = value.get("metrics")
+    expected_metrics = {
+        "input_file_count", "input_observation_count", "input_observation_elapsed_ns",
+        "semantic_total_bytes", "semantic_unique_bytes", "semantic_reused_bytes",
+        "model_assignment", "model_quality", "quota", "cost", "service_latency",
+    }
+    if not isinstance(metrics, dict) or set(metrics) != expected_metrics:
+        raise GoalFlowError("Run telemetry metrics are incomplete or unknown")
+    integer_metrics = {
+        "input_file_count", "input_observation_count", "input_observation_elapsed_ns",
+        "semantic_total_bytes", "semantic_unique_bytes", "semantic_reused_bytes",
+    }
+    for name, metric in metrics.items():
+        if not isinstance(metric, dict) or set(metric) != {"value", "provenance"} or metric["provenance"] not in TELEMETRY_PROVENANCE:
+            raise GoalFlowError("Run telemetry metric provenance is invalid")
+        if name in integer_metrics and (not isinstance(metric["value"], int) or isinstance(metric["value"], bool) or metric["value"] < 0):
+            raise GoalFlowError("Run telemetry integer metric is invalid")
+    if metrics["model_assignment"]["provenance"] != "declared" or metrics["model_assignment"]["value"] not in AGENT_PROFILES:
+        raise GoalFlowError("Run telemetry model assignment must be a declared agent profile")
+    for name in ("model_quality", "quota", "cost", "service_latency"):
+        if metrics[name] != {"value": None, "provenance": "unavailable"}:
+            raise GoalFlowError(f"Run telemetry {name} must remain unavailable")
+    if metrics["semantic_unique_bytes"]["value"] > metrics["semantic_total_bytes"]["value"] or metrics["semantic_reused_bytes"]["value"] > metrics["semantic_total_bytes"]["value"]:
+        raise GoalFlowError("Run telemetry semantic byte totals are inconsistent")
+    def reject_forbidden_keys(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if str(key).casefold() in TELEMETRY_FORBIDDEN_KEYS:
+                    raise GoalFlowError("Run telemetry contains a forbidden sensitive/raw field")
+                reject_forbidden_keys(child)
+        elif isinstance(node, list):
+            for child in node:
+                reject_forbidden_keys(child)
+    reject_forbidden_keys(value)
+    if len(canonical_bytes(value)) > MAX_RUN_TELEMETRY_BYTES:
+        raise GoalFlowError("Run telemetry exceeds 4 KiB")
+
+
+def declared_context_exception(value: Any) -> Any:
+    if isinstance(value, dict) and set(value) == {TELEMETRY_DECLARED_CONTEXT_KEY, TELEMETRY_ENVELOPE_KEY}:
+        return value[TELEMETRY_DECLARED_CONTEXT_KEY]
+    return value
+
+
+def validate_manifest(value: dict[str, Any], *, allow_legacy_context_exception: bool = False) -> None:
     required = {"schema_version", "record_type", "goal_id", "stage_id", "run_id", "project_root_identity", "artifact_root", "limits", "inputs", "outputs", "forbidden", "context_exception"}
     if set(value) != required:
         raise GoalFlowError(f"manifest fields are incomplete or unknown: {sorted(set(value) ^ required)}")
@@ -439,8 +717,8 @@ def validate_manifest(value: dict[str, Any]) -> None:
         input_paths.append(enforce_scoped_path_policy(item.get("path", "")))
         if not isinstance(item["reason"], str) or not item["reason"] or len(item["reason"]) > 2000:
             raise GoalFlowError("manifest input reason is required and bounded")
-        if "locator" in item and not isinstance(item["locator"], dict):
-            raise GoalFlowError("manifest input locator must be an object")
+        if "locator" in item:
+            validate_input_binding(item["locator"])
         if not isinstance(item.get("bytes"), int) or isinstance(item["bytes"], bool) or item["bytes"] < 0:
             raise GoalFlowError("manifest input bytes must be nonnegative")
         total += item["bytes"]
@@ -465,8 +743,16 @@ def validate_manifest(value: dict[str, Any]) -> None:
         raise GoalFlowError("invalid manifest project root identity")
     if not isinstance(value["forbidden"], list) or len(value["forbidden"]) > 20 or len(value["forbidden"]) != len(set(value["forbidden"])) or any(not isinstance(item, str) or not item or len(item) > 256 for item in value["forbidden"]):
         raise GoalFlowError("manifest forbidden entries must be unique bounded non-empty strings")
-    if value["context_exception"] is not None and not isinstance(value["context_exception"], dict):
-        raise GoalFlowError("manifest context_exception must be an object or null")
+    context_exception = value["context_exception"]
+    if context_exception is not None:
+        canonical_envelope = isinstance(context_exception, dict) and set(context_exception) == {TELEMETRY_DECLARED_CONTEXT_KEY, TELEMETRY_ENVELOPE_KEY}
+        if allow_legacy_context_exception and isinstance(context_exception, dict) and not canonical_envelope:
+            return
+        if not canonical_envelope:
+            raise GoalFlowError("manifest context_exception must be null or the canonical telemetry envelope")
+        if context_exception[TELEMETRY_DECLARED_CONTEXT_KEY] is not None and not allow_legacy_context_exception:
+            raise GoalFlowError("caller-declared context_exception content is forbidden; store detail as an artifact and pass only its bound input reference")
+        validate_run_telemetry(context_exception[TELEMETRY_ENVELOPE_KEY])
 
 
 def validate_result(value: dict[str, Any], *, expected: tuple[str, str, str] | None = None) -> None:
@@ -488,7 +774,11 @@ def validate_result(value: dict[str, Any], *, expected: tuple[str, str, str] | N
     summary = value.get("summary")
     if not isinstance(summary, list) or len(summary) > 5 or any(not isinstance(line, str) for line in summary) or sum(len(line) for line in summary) > 1200:
         raise GoalFlowError("Run Result summary is unbounded")
-    for field, maximum in (("findings", 5), ("artifacts", 5), ("blockers", 3)):
+    for field, maximum in (
+        ("findings", RESULT_PROJECTION_LIMITS["evidence"]["findings"]),
+        ("artifacts", RESULT_PROJECTION_LIMITS["evidence"]["artifacts"]),
+        ("blockers", RESULT_PROJECTION_LIMITS["evidence"]["blockers"]),
+    ):
         if not isinstance(value.get(field), list) or len(value[field]) > maximum or any(not isinstance(item, str) or len(item) > MAX_TEXT_FIELD_LENGTH for item in value[field]):
             raise GoalFlowError(f"Run Result {field} is unbounded or malformed")
     checks = value["checks"]
@@ -513,6 +803,50 @@ def validate_result(value: dict[str, Any], *, expected: tuple[str, str, str] | N
     require_unique_paths(value["artifacts"], "Run Result artifact")
     if "changed_file_inventory" in value:
         enforce_scoped_path_policy(value["changed_file_inventory"])
+
+
+def validate_new_result_context(value: dict[str, Any], result_profile: str | None = None) -> None:
+    """Validate the pre-dispatch parent projection chosen for a newly checkpointed Result.
+
+    Older immutable Results retain their existing read compatibility through
+    ``validate_result``. A Run without ``result_profile`` stays on that legacy
+    validation path; every newly prepared Run records an explicit profile.
+    """
+    if result_profile is None:
+        return
+    limits = RESULT_PROJECTION_LIMITS.get(result_profile)
+    if limits is None:
+        raise GoalFlowError("invalid Run Result projection profile")
+    if len(canonical_bytes(value)) > limits["max_bytes"]:
+        raise GoalFlowError(f"new Run Result exceeds the {result_profile or 'legacy'} projection byte budget")
+    summary = value["summary"]
+    if sum(len(item) for item in summary) > limits["summary_chars"]:
+        raise GoalFlowError("new Run Result summary exceeds the parent-context budget")
+    details = [*summary, *value["findings"], *value["blockers"], value["next_step"]]
+    for item in details:
+        if "\n" in item or "\r" in item:
+            raise GoalFlowError("new Run Result parent-facing text must be single-line; store detailed text as a Run artifact")
+    for field in ("findings", "blockers"):
+        if len(value[field]) > limits[field]:
+            raise GoalFlowError(f"new Run Result {field} count exceeds the {result_profile or 'legacy'} projection budget")
+        if any(len(item) > limits["detail_chars"] for item in value[field]):
+            raise GoalFlowError(f"new Run Result {field} entry exceeds the parent-context budget")
+    if len(value["artifacts"]) > limits["artifacts"]:
+        raise GoalFlowError(f"new Run Result artifact count exceeds the {result_profile or 'legacy'} projection budget")
+    if len(value["next_step"]) > limits["next_step_chars"]:
+        raise GoalFlowError("new Run Result next_step exceeds the parent-context budget")
+    if sum(len(item) for item in details) > limits["text_chars"]:
+        raise GoalFlowError("new Run Result parent-facing text exceeds the aggregate context budget")
+    normalized = [item.strip().casefold() for item in details if item.strip()]
+    if len(normalized) != len(set(normalized)):
+        raise GoalFlowError("new Run Result repeats parent-facing text; keep one canonical statement and reference artifacts for detail")
+    if len(value["checks"]) > limits["checks"]:
+        raise GoalFlowError("new Run Result check count exceeds the parent-context budget")
+    parent_strings = [*details, *(check["evidence_ref"] for check in value["checks"])]
+    for item in parent_strings:
+        folded = item.casefold()
+        if any(marker in folded for marker in FORBIDDEN_PARENT_RESULT_MARKERS) or LONG_ENCODED_RESULT_TOKEN_RE.search(item):
+            raise GoalFlowError("new Run Result contains an embedded payload carrier; store content as an artifact and return its locator")
 
 
 def empty_runtime(root: Path, runtime_id: str) -> dict[str, Any]:
@@ -597,11 +931,24 @@ class Runtime:
     def check_authority_binding(self, state: dict[str, Any]) -> None:
         migration = state.get("migration", {})
         binding = migration.get("authority_binding")
+        legacy = recognized_legacy_authorities(self.root)
+        bound_paths = {
+            entry.get("path")
+            for entry in binding.get("paths", [])
+            if isinstance(entry, dict)
+        } if isinstance(binding, dict) else set()
+        if legacy and (
+            migration.get("status") not in {"active", "incident"}
+            or binding is None
+            or any(path not in bound_paths for path in legacy)
+        ):
+            raise GoalFlowError(
+                "dual control planes detected; reconcile or explicitly migrate the recognized legacy authority"
+            )
         if migration.get("status") not in {"active", "incident"} or binding is None:
             return
         for entry in binding.get("paths", []):
-            path = contained_path(self.root, entry["path"], allow_missing=False)
-            if sha256_file(path) != entry["sha256"]:
+            if secure_bound_file_digest(self.root, entry["path"]) != entry["sha256"]:
                 raise GoalFlowError("legacy authority binding drift; reconciliation required")
 
     def goal(self, state: dict[str, Any], goal_id: str) -> dict[str, Any]:
@@ -642,9 +989,10 @@ class Runtime:
         identity = goal["goal_id"]
         for run_id, run in goal["runs"].items():
             manifest = self.bound_object(run["manifest_ref"], run["manifest_sha256"])
-            validate_manifest(manifest)
+            validate_manifest(manifest, allow_legacy_context_exception=True)
             if (manifest["goal_id"], manifest["stage_id"], manifest["run_id"]) != (identity, run["stage_id"], run_id):
                 raise GoalFlowError("nested Run Manifest identity mismatch")
+            verify_manifest_input_references(self, manifest, observe_files=False)
             if run.get("result_ref") is None:
                 if run.get("result_sha256") is not None:
                     raise GoalFlowError("Run Result digest exists without reference")
@@ -809,7 +1157,7 @@ def validate_goal(goal: dict[str, Any], goal_id: str) -> None:
     for run_id, run in runs.items():
         require_id(run_id, "run_id")
         run_required = {"schema_version", "record_type", "goal_id", "stage_id", "run_id", "objective", "profile", "actor_id", "leaf_only", "writer", "status", "revision", "manifest_ref", "manifest_sha256", "result_ref", "result_sha256", "retry_of", "verifies_run_id"}
-        if not isinstance(run, dict) or not run_required.issubset(run) or set(run) - (run_required | {"accepted_by_validator_run_id", "accepted_verdict"}):
+        if not isinstance(run, dict) or not run_required.issubset(run) or set(run) - (run_required | {"accepted_by_validator_run_id", "accepted_verdict", "result_profile"}):
             raise GoalFlowError("Run fields are incomplete or unknown")
         if run.get("schema_version") != 1 or run.get("record_type") != "goalflow_run" or run.get("run_id") != run_id or run.get("goal_id") != goal_id:
             raise GoalFlowError("invalid Run record")
@@ -817,6 +1165,8 @@ def validate_goal(goal: dict[str, Any], goal_id: str) -> None:
             raise GoalFlowError("Run is not owned by its Stage")
         if run.get("status") not in RUN_STATUSES or run.get("profile") not in AGENT_PROFILES:
             raise GoalFlowError("invalid Run lifecycle/profile")
+        if "result_profile" in run and run["result_profile"] not in RESULT_PROJECTION_LIMITS:
+            raise GoalFlowError("invalid Run Result projection profile")
         if not isinstance(run["objective"], str) or not run["objective"] or len(run["objective"]) > MAX_TEXT_FIELD_LENGTH or run["leaf_only"] is not True or not isinstance(run["writer"], bool) or not isinstance(run["revision"], int) or isinstance(run["revision"], bool) or run["revision"] < 0:
             raise GoalFlowError("invalid Run objective/actor/authority/revision")
         require_id(run["actor_id"], "Run actor_id")
@@ -1224,31 +1574,228 @@ def validate_assurance_relations(goal: dict[str, Any], records: dict[str, list[d
             raise GoalFlowError("approval policy requires an explicit unverified separation claim")
 
 
+def accepted_validator_proves(goal: dict[str, Any], subject: dict[str, Any], runtime: Runtime) -> bool:
+    """Legacy-v1 compatibility proof; actor strings are not an identity guarantee."""
+    validator_id = subject.get("accepted_by_validator_run_id")
+    validator = goal["runs"].get(validator_id)
+    if (
+        not isinstance(validator_id, str)
+        or not isinstance(validator, dict)
+        or validator_id == subject.get("run_id")
+        or validator.get("profile") != "Validator"
+        or validator.get("status") != "succeeded"
+        or validator.get("verifies_run_id") != subject.get("run_id")
+        or not validator.get("actor_id")
+        or validator.get("actor_id") == subject.get("actor_id")
+        or subject.get("status") != "succeeded"
+        or subject.get("accepted_verdict") != "accept"
+    ):
+        return False
+    try:
+        result = run_result(validator, runtime)
+    except GoalFlowError:
+        return False
+    checks = result.get("checks", [])
+    return (
+        result.get("status") == "succeeded"
+        and result.get("verdict") == "accept"
+        and result.get("verifies_run_id") == subject.get("run_id")
+        and bool(checks)
+        and all(check.get("status") == "passed" and check.get("exit_code") == 0 for check in checks)
+    )
+
+
 def has_accepted_validator(goal: dict[str, Any], stage: dict[str, Any], runtime: Runtime) -> bool:
-    """Legacy-v1 compatibility only; actor strings are not an identity guarantee."""
     for validator_id in stage.get("run_ids", []):
         validator = goal["runs"].get(validator_id)
-        if not isinstance(validator, dict) or validator.get("profile") != "Validator" or validator.get("status") != "succeeded":
+        if not isinstance(validator, dict):
             continue
-        subject_id = validator.get("verifies_run_id")
-        subject = goal["runs"].get(subject_id)
-        if not isinstance(subject, dict) or subject_id == validator_id:
-            continue
-        if not validator.get("actor_id") or validator.get("actor_id") == subject.get("actor_id"):
-            continue
-        if subject.get("status") != "succeeded" or subject.get("accepted_by_validator_run_id") != validator_id or subject.get("accepted_verdict") != "accept":
-            continue
-        result_ref = validator.get("result_ref")
-        if not result_ref:
-            continue
-        result = runtime.bound_object(result_ref, validator.get("result_sha256"), max_bytes=MAX_RESULT_BYTES)
-        if result.get("verdict") != "accept" or result.get("verifies_run_id") != subject_id:
-            continue
-        checks = result.get("checks", [])
-        if not checks or any(check.get("status") != "passed" or check.get("exit_code") != 0 for check in checks):
-            continue
-        return True
+        subject = goal["runs"].get(validator.get("verifies_run_id"))
+        if isinstance(subject, dict) and subject.get("accepted_by_validator_run_id") == validator_id and accepted_validator_proves(goal, subject, runtime):
+            return True
     return False
+
+
+def secure_reuse_input_observation(root: Path, raw: str, *, max_bytes: int) -> dict[str, Any]:
+    """Observe an input while rejecting case-fold aliases before following any component."""
+    relative = enforce_scoped_path_policy(raw)
+    parts = PurePosixPath(relative).parts
+    directory_descriptors: list[int] = []
+    descriptor: int | None = None
+    try:
+        root_observed = os.lstat(root)
+        if stat.S_ISLNK(root_observed.st_mode) or is_reparse_stat(root_observed) or not stat.S_ISDIR(root_observed.st_mode):
+            raise GoalFlowError(f"observation root must be a non-reparse directory: {root}")
+        if (
+            not hasattr(os, "O_NOFOLLOW")
+            or os.open not in getattr(os, "supports_dir_fd", set())
+            or os.stat not in getattr(os, "supports_dir_fd", set())
+            or os.stat not in getattr(os, "supports_follow_symlinks", set())
+            or os.listdir not in getattr(os, "supports_fd", set())
+        ):
+            raise GoalFlowError("platform lacks secure descriptor traversal for input observation")
+        directory_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW
+        current = os.open(root, directory_flags)
+        directory_descriptors.append(current)
+        opened_root = os.fstat(current)
+        if not stat.S_ISDIR(opened_root.st_mode) or is_reparse_stat(opened_root):
+            raise GoalFlowError(f"observation root must be a non-reparse directory: {root}")
+        for index, part in enumerate(parts):
+            aliases = [name for name in os.listdir(current) if name.casefold() == part.casefold()]
+            if aliases != [part]:
+                raise GoalFlowError(f"input path is missing or has a case alias: {relative}")
+            observed = os.stat(part, dir_fd=current, follow_symlinks=False)
+            if stat.S_ISLNK(observed.st_mode) or is_reparse_stat(observed):
+                raise GoalFlowError(f"symlink/reparse paths are forbidden: {relative}")
+            if index < len(parts) - 1:
+                if not stat.S_ISDIR(observed.st_mode):
+                    raise GoalFlowError(f"input path ancestor is not a regular directory: {relative}")
+                current = os.open(part, directory_flags, dir_fd=current)
+                opened_directory = os.fstat(current)
+                if not stat.S_ISDIR(opened_directory.st_mode) or is_reparse_stat(opened_directory):
+                    raise GoalFlowError(f"input path ancestor is not a regular directory: {relative}")
+                directory_descriptors.append(current)
+            else:
+                descriptor = os.open(part, file_flags, dir_fd=current)
+        if descriptor is None:
+            raise GoalFlowError("input path is empty")
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or is_reparse_stat(before):
+            raise GoalFlowError(f"scoped path is not a regular non-reparse file: {relative}")
+        if before.st_size > max_bytes:
+            raise GoalFlowError(f"scoped file exceeds {max_bytes} bytes: {relative}")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise GoalFlowError(f"scoped file exceeds {max_bytes} bytes: {relative}")
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        if total != before.st_size or not same_file_observation(before, after):
+            raise GoalFlowError(f"file changed while being observed: {relative}")
+        return {"path": relative, "sha256": digest.hexdigest(), "bytes": total}
+    except GoalFlowError:
+        raise
+    except OSError as exc:
+        raise GoalFlowError(f"unable to securely observe input {relative}: {exc}") from exc
+    finally:
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        for directory_descriptor in reversed(directory_descriptors):
+            with contextlib.suppress(OSError):
+                os.close(directory_descriptor)
+
+
+def input_reference_value(manifest: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "record_type": INPUT_REFERENCE_RECORD_TYPE,
+        "project_root_identity": manifest["project_root_identity"],
+        "path": item["path"],
+        "sha256": item["sha256"],
+        "bytes": item["bytes"],
+    }
+
+
+def load_input_reference(runtime: Runtime, manifest: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    binding = item.get("locator")
+    validate_input_binding(binding)
+    reference = runtime.bound_object(binding["ref"], binding["sha256"])
+    validate_input_reference(reference)
+    expected = input_reference_value(manifest, item)
+    if reference != expected:
+        if reference.get("path", "").casefold() == str(item.get("path", "")).casefold():
+            raise GoalFlowError("aliased input reference path is forbidden")
+        raise GoalFlowError("input reference path/content/project identity drift")
+    return reference
+
+
+def verify_manifest_input_references(runtime: Runtime, manifest: dict[str, Any], *, observe_files: bool) -> None:
+    seen_references: set[str] = set()
+    maximum = min(MAX_SINGLE_SCOPED_FILE_BYTES, manifest["limits"]["max_total_bytes"])
+    for item in manifest["inputs"]:
+        reference = load_input_reference(runtime, manifest, item)
+        ref = item["locator"]["ref"]
+        if ref in seen_references:
+            raise GoalFlowError("aliased content-addressed input reference is forbidden")
+        seen_references.add(ref)
+        if observe_files:
+            observed = secure_reuse_input_observation(runtime.root, item["path"], max_bytes=maximum)
+            if observed["bytes"] != reference["bytes"] or observed["sha256"] != reference["sha256"]:
+                raise GoalFlowError(f"reused input drifted: {item['path']}")
+
+
+def prepare_manifest_input_bindings(runtime: Runtime, manifest: dict[str, Any], profile: str) -> dict[str, Any]:
+    """Bind each current input to an immutable object and attach bounded preparation telemetry."""
+    validate_manifest(manifest)
+    if profile not in AGENT_PROFILES:
+        raise GoalFlowError("invalid telemetry model assignment")
+    declared_context = declared_context_exception(manifest["context_exception"])
+    maximum = min(MAX_SINGLE_SCOPED_FILE_BYTES, manifest["limits"]["max_total_bytes"])
+    started = time.monotonic_ns()
+    seen_references: set[str] = set()
+    unique_content: set[str] = set()
+    unique_bytes = 0
+    reused_bytes = 0
+    for item in manifest["inputs"]:
+        observed = secure_reuse_input_observation(runtime.root, item["path"], max_bytes=maximum)
+        if observed["bytes"] != item["bytes"] or observed["sha256"] != item["sha256"]:
+            raise GoalFlowError(f"Run Manifest input drift: {item['path']}")
+        binding = item.get("locator")
+        if binding is None:
+            reference = input_reference_value(manifest, item)
+            validate_input_reference(reference)
+            ref, digest = runtime.object_write(reference)
+            reuse = "created"
+        else:
+            reference = load_input_reference(runtime, manifest, item)
+            ref, digest = binding["ref"], binding["sha256"]
+            reuse = "reused"
+            reused_bytes += item["bytes"]
+        if ref in seen_references:
+            raise GoalFlowError("aliased content-addressed input reference is forbidden")
+        seen_references.add(ref)
+        item["locator"] = {
+            "schema_version": 1,
+            "record_type": INPUT_BINDING_RECORD_TYPE,
+            "ref": ref,
+            "sha256": digest,
+            "reuse": reuse,
+        }
+        if item["sha256"] not in unique_content:
+            unique_content.add(item["sha256"])
+            unique_bytes += item["bytes"]
+    elapsed = max(0, time.monotonic_ns() - started)
+    telemetry = {
+        "schema_version": 1,
+        "record_type": RUN_TELEMETRY_RECORD_TYPE,
+        "metrics": {
+            "input_file_count": telemetry_metric(len(manifest["inputs"]), "measured"),
+            "input_observation_count": telemetry_metric(len(manifest["inputs"]), "measured"),
+            "input_observation_elapsed_ns": telemetry_metric(elapsed, "measured"),
+            "semantic_total_bytes": telemetry_metric(sum(item["bytes"] for item in manifest["inputs"]), "measured"),
+            "semantic_unique_bytes": telemetry_metric(unique_bytes, "measured"),
+            "semantic_reused_bytes": telemetry_metric(reused_bytes, "measured"),
+            "model_assignment": telemetry_metric(profile, "declared"),
+            "model_quality": telemetry_metric(None, "unavailable"),
+            "quota": telemetry_metric(None, "unavailable"),
+            "cost": telemetry_metric(None, "unavailable"),
+            "service_latency": telemetry_metric(None, "unavailable"),
+        },
+    }
+    validate_run_telemetry(telemetry)
+    manifest["context_exception"] = {
+        TELEMETRY_DECLARED_CONTEXT_KEY: declared_context,
+        TELEMETRY_ENVELOPE_KEY: telemetry,
+    }
+    validate_manifest(manifest)
+    return telemetry
 
 
 def manifest_input_drift(root: Path, manifest: dict[str, Any]) -> list[str]:
@@ -1271,7 +1818,8 @@ def assurance_objects(goal: dict[str, Any], runtime: Runtime, collection: str) -
 
 def run_manifest(run: dict[str, Any], runtime: Runtime) -> dict[str, Any]:
     manifest = runtime.bound_object(run["manifest_ref"], run["manifest_sha256"])
-    validate_manifest(manifest)
+    validate_manifest(manifest, allow_legacy_context_exception=True)
+    verify_manifest_input_references(runtime, manifest, observe_files=False)
     return manifest
 
 
@@ -1500,6 +2048,100 @@ def assurance_completion_gate(goal: dict[str, Any], runtime: Runtime) -> None:
         raise GoalFlowError("Goal completion requires the latest final self-attestation to approve the current snapshot")
 
 
+def accepted_outputs(goal: dict[str, Any], runtime: Runtime) -> list[dict[str, Any]]:
+    """Return accepted project deliverables from the authoritative v2 snapshot or legacy acceptance."""
+    entries: list[dict[str, Any]] = []
+    if goal.get("assurance") is not None:
+        assurance_completion_gate(goal, runtime)
+        snapshot, _ = current_snapshot(goal, runtime)
+        for item in snapshot["files"]:
+            if "project_deliverable" not in item["roles"]:
+                continue
+            entries.append({
+                "goal_id": goal["goal_id"],
+                "path": item["path"],
+                "sha256": item["sha256"],
+                "bytes": item["bytes"],
+            })
+    else:
+        for stage_id in goal["stage_order"]:
+            stage = goal["stages"][stage_id]
+            for run_id in stage["run_ids"]:
+                run = goal["runs"][run_id]
+                if not accepted_validator_proves(goal, run, runtime):
+                    continue
+                manifest = run_manifest(run, runtime)
+                for item in manifest["outputs"]:
+                    if item["kind"] == "project_deliverable":
+                        entries.append({
+                            "goal_id": goal["goal_id"],
+                            "stage_id": stage_id,
+                            "run_id": run_id,
+                            "path": item["path"],
+                        })
+    if len(entries) > MAX_VIEW_ENTRIES:
+        raise GoalFlowError(f"accepted output view exceeds {MAX_VIEW_ENTRIES} entries")
+    return sorted(entries, key=lambda item: (item.get("stage_id", ""), item.get("run_id", ""), item["path"]))
+
+
+def paginated_outputs(
+    goal_id: str,
+    goal_status: str,
+    entries: list[dict[str, Any]],
+    *,
+    offset: int,
+    limit: int,
+    expected_view_digest: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise GoalFlowError("outputs offset must be a nonnegative integer")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_VIEW_ENTRIES:
+        raise GoalFlowError(f"outputs limit must be between 1 and {MAX_VIEW_ENTRIES}")
+    total = len(entries)
+    if offset > total:
+        raise GoalFlowError(f"outputs offset {offset} exceeds total {total}")
+    view_digest = sha256_bytes(canonical_bytes({
+        "goal_id": goal_id,
+        "goal_status": goal_status,
+        "outputs": entries,
+    }))
+    if expected_view_digest is not None and (not isinstance(expected_view_digest, str) or not HASH_RE.fullmatch(expected_view_digest)):
+        raise GoalFlowError("outputs view digest must be a lowercase SHA-256")
+    if offset > 0 and expected_view_digest is None:
+        raise GoalFlowError("outputs pages after offset 0 require --view-digest from the previous page")
+    if expected_view_digest is not None and expected_view_digest != view_digest:
+        raise GoalFlowError("accepted outputs view changed; restart pagination at offset 0")
+
+    page: list[dict[str, Any]] = []
+
+    def envelope(items: list[dict[str, Any]]) -> dict[str, Any]:
+        next_offset = offset + len(items)
+        has_more = next_offset < total
+        return {
+            "schema_version": 1,
+            "record_type": "goalflow_outputs",
+            "goal_id": goal_id,
+            "goal_status": goal_status,
+            "total": total,
+            "offset": offset,
+            "count": len(items),
+            "limit": limit,
+            "view_digest": view_digest,
+            "has_more": has_more,
+            "next_offset": next_offset if has_more else None,
+            "outputs": items,
+        }
+
+    for entry in entries[offset:offset + limit]:
+        candidate = [*page, entry]
+        if len(canonical_bytes(envelope(candidate))) > MAX_OUTPUT_PAGE_BYTES:
+            break
+        page = candidate
+    if offset < total and not page:
+        raise GoalFlowError("one accepted output entry exceeds the bounded page size")
+    return bounded_view(envelope(page), label="accepted outputs page", maximum=MAX_OUTPUT_PAGE_BYTES)
+
+
 def classify_legacy_snapshot(snapshot: dict[str, Any]) -> str:
     """Return completed, quiescence_required, or refuse; never infer safety."""
     if not isinstance(snapshot, dict) or not snapshot.get("inventory_complete"):
@@ -1532,10 +2174,109 @@ def snapshot_observation(root: Path, entries: list[dict[str, Any]]) -> tuple[lis
     if len(raw_paths) != len(entries):
         raise GoalFlowError("migration snapshot entries must be objects")
     require_unique_paths(raw_paths, "migration snapshot")
-    observed = [secure_file_observation(root, path) for path in sorted(raw_paths)]
+    observed = [secure_migration_read(root, path)[0] for path in sorted(raw_paths)]
     if sum(item["bytes"] for item in observed) > MAX_TOTAL_SNAPSHOT_BYTES:
         raise GoalFlowError("migration snapshot exceeds total byte limit")
-    return observed, sha256_bytes(canonical_bytes(observed))
+    content_binding = [{key: item[key] for key in ("path", "sha256", "bytes")} for item in observed]
+    return observed, sha256_bytes(canonical_bytes(content_binding))
+
+
+def migration_fault(barrier: str) -> None:
+    """No-op seam patched by end-to-end fault-injection tests at real mutation barriers."""
+    return None
+
+
+def migration_staged_path(staging: Path, raw: str) -> Path:
+    return staging / "migration" / "legacy" / PurePosixPath(enforce_scoped_path_policy(raw))
+
+
+def verify_staged_migration_sources(root: Path, staging: Path, sources: list[dict[str, Any]]) -> None:
+    if not isinstance(sources, list) or len(sources) > 100:
+        raise GoalFlowError("staged migration sources are invalid or unbounded")
+    paths = [item.get("path", "") for item in sources if isinstance(item, dict)]
+    if len(paths) != len(sources):
+        raise GoalFlowError("staged migration sources must be objects")
+    require_unique_paths(paths, "staged migration source")
+    for source in sources:
+        if set(source) != {"path", "sha256", "bytes", "device", "inode", "mtime_ns"}:
+            raise GoalFlowError("staged migration source binding is incomplete")
+        destination = migration_staged_path(staging, source["path"])
+        relative = destination.relative_to(root).as_posix()
+        copied, _ = secure_migration_read(root, relative)
+        if copied["sha256"] != source["sha256"] or copied["bytes"] != source["bytes"]:
+            raise GoalFlowError(f"staged migration copy does not match H1: {source['path']}")
+
+
+def migration_cutover_entries(plan: dict[str, Any], sources: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    checkpoint = enforce_scoped_path_policy(plan.get("legacy_checkpoint", ""))
+    routes = plan.get("routing", [])
+    if not isinstance(routes, list) or len(routes) > 100:
+        raise GoalFlowError("migration routing inventory is invalid or unbounded")
+    normalized: list[dict[str, Any]] = []
+    for route in routes:
+        if not isinstance(route, dict) or set(route) != {"path", "before_sha256", "after_text"}:
+            raise GoalFlowError("migration routing entry is incomplete or unknown")
+        path = enforce_scoped_path_policy(route["path"])
+        if not HASH_RE.fullmatch(str(route["before_sha256"])) or not isinstance(route["after_text"], str):
+            raise GoalFlowError("migration routing hashes/text are invalid")
+        replacement = route["after_text"].encode("utf-8")
+        if len(replacement) > MAX_SINGLE_SCOPED_FILE_BYTES:
+            raise GoalFlowError("migration routing replacement is unbounded")
+        normalized.append({**route, "path": path, "after_bytes": replacement})
+    all_paths = [checkpoint, *(item["path"] for item in normalized)]
+    require_unique_paths(all_paths, "migration cutover")
+    source_paths = {item.get("path") for item in sources}
+    if any(path not in source_paths for path in all_paths):
+        raise GoalFlowError("checkpoint and routing files must be included in the H1 snapshot")
+    return checkpoint, sorted(normalized, key=lambda item: item["path"])
+
+
+def migration_write_journal(staging: Path, journal: dict[str, Any], phase: str) -> None:
+    updated = dict(journal)
+    updated["phase"] = phase
+    atomic_json(staging / "migration" / "cutover-journal.json", updated)
+    journal.clear()
+    journal.update(updated)
+
+
+def migration_restore_originals(root: Path, staging: Path, sources: list[dict[str, Any]], paths: list[str]) -> list[dict[str, Any]]:
+    by_path = {item["path"]: item for item in sources}
+    for raw in reversed(paths):
+        source = by_path[raw]
+        backup = migration_staged_path(staging, raw)
+        backup_observed, data = secure_migration_read(root, backup.relative_to(root).as_posix())
+        if backup_observed["sha256"] != source["sha256"] or backup_observed["bytes"] != source["bytes"]:
+            raise GoalFlowError(f"migration recovery backup does not match H1: {raw}")
+        atomic_write(root / PurePosixPath(raw), data)
+        restored, _ = secure_migration_read(root, raw)
+        if restored["sha256"] != source["sha256"] or restored["bytes"] != source["bytes"]:
+            raise GoalFlowError(f"migration recovery failed to restore exact bytes: {raw}")
+    refreshed, _ = snapshot_observation(root, [{"path": item["path"]} for item in sources])
+    return refreshed
+
+
+def migration_recover_interrupted(root: Path, staging: Path, plan: dict[str, Any]) -> None:
+    journal_path = staging / "migration" / "cutover-journal.json"
+    try:
+        os.lstat(journal_path)
+    except FileNotFoundError:
+        return
+    secure_path_components(root, journal_path, expect_directory=False)
+    journal = read_json(journal_path)
+    expected_plan = sha256_bytes(canonical_bytes(plan))
+    if journal.get("record_type") != "goalflow_cutover_journal" or journal.get("migration_id") != plan.get("migration_id") or journal.get("plan_sha256") != expected_plan:
+        raise GoalFlowError("stale or mismatched migration cutover journal")
+    if journal.get("phase") in {"prepared", "rolled_back"}:
+        return
+    manifest_path = staging / "migration" / "import-manifest.json"
+    manifest = read_json(manifest_path)
+    sources = manifest.get("sources")
+    checkpoint, routes = migration_cutover_entries(plan, sources)
+    refreshed = migration_restore_originals(root, staging, sources, [checkpoint, *(item["path"] for item in routes)])
+    manifest["sources"] = refreshed
+    atomic_json(manifest_path, manifest)
+    atomic_json(staging / "state.json", empty_runtime(root, f"migrated-{plan['migration_id']}"))
+    migration_write_journal(staging, journal, "rolled_back")
 
 
 def build_quiescence_attestation(plan: dict[str, Any], snapshot: dict[str, Any], inventory: dict[str, Any], labels: list[str]) -> dict[str, Any]:
@@ -1596,6 +2337,7 @@ def command_init(args: argparse.Namespace) -> dict[str, Any]:
     root = Path(args.project_root).resolve(strict=True)
     runtime = root / ".codex-runtime"
     if args.init_action == "plan":
+        require_no_legacy_authority(root)
         try:
             os.lstat(runtime)
         except FileNotFoundError:
@@ -1615,6 +2357,7 @@ def command_init(args: argparse.Namespace) -> dict[str, Any]:
     computed = sha256_bytes(canonical_bytes(plan))
     if supplied != computed or args.confirm_sha != computed:
         raise GoalFlowError("initialization plan confirmation mismatch")
+    require_no_legacy_authority(root)
     try:
         os.lstat(runtime)
     except FileNotFoundError:
@@ -1658,11 +2401,47 @@ def runtime_for_args(args: argparse.Namespace) -> Runtime:
     return Runtime(Path(args.project_root), allow_legacy_v1=allow_legacy)
 
 
+def resolve_goal_id(state: dict[str, Any], requested_goal_id: str | None, *, view: str) -> str:
+    goal_id = requested_goal_id or state["selected_goal_id"]
+    if goal_id is None:
+        if len(state["goals"]) == 1:
+            goal_id = next(iter(state["goals"]))
+        else:
+            raise GoalFlowError(f"{view} requires an explicit unambiguous Goal")
+    require_id(goal_id, "goal_id")
+    if goal_id not in state["goals"]:
+        raise GoalFlowError(f"unknown Goal: {goal_id}")
+    return goal_id
+
+
+def writer_slot_projection(slot: dict[str, Any] | None) -> dict[str, Any] | None:
+    if slot is None:
+        return None
+    return {
+        "goal_id": slot["goal_id"],
+        "stage_id": slot["stage_id"],
+        "run_id": slot["run_id"],
+        "target_count": len(slot["targets"]),
+        "targets_sha256": slot["targets_sha256"],
+    }
+
+
+def current_run_projection(run: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "run_id": run["run_id"],
+        "status": run["status"],
+        "profile": run["profile"],
+        "result_profile": run.get("result_profile", "legacy"),
+        "writer": run["writer"],
+        "acceptance": run.get("accepted_verdict"),
+    }
+
+
 def command_read(args: argparse.Namespace) -> dict[str, Any]:
     runtime = runtime_for_args(args)
     state = runtime.load()
     if args.command == "inspect":
-        return {"runtime_id": state["runtime_id"], "revision": state["revision"], "selected_goal_id": state["selected_goal_id"], "goal_count": len(state["goals"]), "writer_slot": state["writer_slot"]}
+        return {"runtime_id": state["runtime_id"], "revision": state["revision"], "selected_goal_id": state["selected_goal_id"], "goal_count": len(state["goals"]), "writer_slot": writer_slot_projection(state["writer_slot"])}
     if args.command == "list-goals":
         goals = []
         for key, value in sorted(state["goals"].items()):
@@ -1678,17 +2457,115 @@ def command_read(args: argparse.Namespace) -> dict[str, Any]:
                 reverify_snapshot(goal, snapshot, digest, runtime)
                 snapshots_reverified += 1
         return {"status": "valid", "revision": state["revision"], "goals_validated": len(state["goals"]), "snapshots_reverified": snapshots_reverified}
-    goal_id = args.goal_id or state["selected_goal_id"]
-    if goal_id is None:
-        if len(state["goals"]) == 1:
-            goal_id = next(iter(state["goals"]))
-        else:
-            raise GoalFlowError("recovery requires an explicit unambiguous Goal")
+    goal_id = resolve_goal_id(state, args.goal_id, view=args.command)
     goal = runtime.goal(state, goal_id)
+    if args.command == "outputs":
+        return paginated_outputs(
+            goal_id,
+            goal["status"],
+            accepted_outputs(goal, runtime),
+            offset=args.offset,
+            limit=args.limit,
+            expected_view_digest=args.view_digest,
+        )
     current = goal.get("current_stage_id")
-    active_runs = [] if current is None else [run_id for run_id in goal["stages"][current]["run_ids"] if goal["runs"][run_id]["status"] not in {"succeeded", "failed", "blocked", "partial", "cancelled"}]
-    action = "append_stage" if current is None else ("reconcile_writer" if state["writer_slot"] else "inspect_active_runs")
-    return {"goal_id": goal_id, "goal_status": goal["status"], "current_stage_id": current, "unfinished_run_ids": active_runs, "writer_slot": state["writer_slot"], "next_action": action}
+    if args.compatibility_full:
+        active_runs = [] if current is None else [
+            run_id for run_id in goal["stages"][current]["run_ids"]
+            if goal["runs"][run_id]["status"] not in {"succeeded", "failed", "blocked", "partial", "cancelled"}
+        ]
+        action = "append_stage" if current is None else ("reconcile_writer" if state["writer_slot"] else "inspect_active_runs")
+        return {
+            "goal_id": goal_id,
+            "goal_status": goal["status"],
+            "current_stage_id": current,
+            "unfinished_run_ids": active_runs,
+            "writer_slot": state["writer_slot"],
+            "next_action": action,
+        }
+    stage = goal["stages"].get(current) if current is not None else None
+    actionable_ids = [] if stage is None else [
+        run_id for run_id in stage["run_ids"]
+        if goal["runs"][run_id]["status"] in {"prepared", "running", "awaiting_validation"}
+    ]
+    if len(actionable_ids) > MAX_VIEW_ENTRIES:
+        raise GoalFlowError(f"recovery view exceeds {MAX_VIEW_ENTRIES} actionable Runs")
+    slot = writer_slot_projection(state["writer_slot"])
+    terminal = goal["status"] in {"completed", "cancelled", "archived"}
+    base = {
+        "schema_version": 1,
+        "record_type": "goalflow_recovery",
+        "runtime_id": state["runtime_id"],
+        "runtime_revision": state["revision"],
+        "goal_revision": goal["revision"],
+        "goal_id": goal_id,
+        "goal_status": goal["status"],
+        "current_stage_id": current,
+        "unfinished_run_ids": actionable_ids,
+        "writer_slot": slot,
+    }
+    if terminal:
+        return bounded_view({
+            **base,
+            "goal": {
+                "goal_id": goal_id,
+                "status": goal["status"],
+                "objective": bounded_text(goal.get("objective", ""), MAX_RECOVERY_OBJECTIVE_BYTES),
+            },
+            "current_stage": None,
+            "current_run": None,
+            "blockers": [],
+            "next_action": "start_new_host_task",
+            "handoff_capsule": {
+                "completed_goal_id": goal_id,
+                "goal_status": goal["status"],
+                "accepted_outputs_command": f"outputs --goal-id {goal_id}",
+                "recommendation": "Start a new host task or session before selecting or starting the next Goal.",
+            },
+        }, label="terminal handoff capsule")
+    blockers: list[str] = []
+    if goal["status"] == "blocked":
+        blockers.append("goal_blocked")
+    if stage is not None and stage["status"] == "blocked":
+        blockers.append("stage_blocked")
+    if slot is not None:
+        blockers.append(f"writer_slot_held:{slot['goal_id']}/{slot['stage_id']}/{slot['run_id']}")
+    if len(actionable_ids) > 1:
+        blockers.append(f"ambiguous_actionable_runs:{len(actionable_ids)}")
+    run = goal["runs"][actionable_ids[0]] if len(actionable_ids) == 1 else None
+    actionable_stage = stage is not None and stage["status"] in {"active", "awaiting_validation", "blocked"}
+    if not actionable_stage:
+        action = "append_stage"
+    elif goal["status"] == "blocked" or stage["status"] == "blocked":
+        action = "resolve_blocker"
+    elif slot is not None:
+        action = "reconcile_writer"
+    elif len(actionable_ids) > 1:
+        action = "resolve_run_ambiguity"
+    elif run is None:
+        action = "prepare_bounded_run"
+    elif run["status"] == "prepared":
+        action = "start_current_run"
+    elif run["status"] == "running":
+        action = "reconcile_interrupted_run"
+    else:
+        action = "complete_assurance_flow" if goal.get("assurance") is not None else "perform_independent_validation"
+    return bounded_view({
+        **base,
+        "goal": {
+            "goal_id": goal_id,
+            "status": goal["status"],
+            "objective": bounded_text(goal.get("objective", ""), MAX_RECOVERY_OBJECTIVE_BYTES),
+        },
+        "current_stage": None if stage is None else {
+            "stage_id": stage["stage_id"],
+            "kind": stage["kind"],
+            "status": stage["status"],
+        },
+        "current_run": None if run is None else current_run_projection(run),
+        "blockers": blockers[:3],
+        "next_action": action,
+    }, label="recovery view")
 
 
 def policy_from_args(args: argparse.Namespace, *, default_paper: bool = False) -> dict[str, Any] | None:
@@ -1802,6 +2679,9 @@ def command_stage(args: argparse.Namespace) -> dict[str, Any]:
 
 def command_run(args: argparse.Namespace) -> dict[str, Any]:
     runtime = runtime_for_args(args)
+    telemetry: dict[str, Any] | None = None
+    response_binding: dict[str, Any] | None = None
+    response_result_profile: str | None = None
     with runtime.mutation(f"run {args.run_action}", args.expected_revision) as state:
         base = state["revision"]
         goal = runtime.goal(state, args.goal_id)
@@ -1818,33 +2698,36 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
             validate_manifest(manifest)
             if (manifest["goal_id"], manifest["stage_id"], manifest["run_id"]) != (args.goal_id, args.stage_id, args.run_id):
                 raise GoalFlowError("Run Manifest identity mismatch")
-            if manifest["project_root_identity"] != project_identity(runtime.root) or manifest_input_drift(runtime.root, manifest):
-                raise GoalFlowError("Run Manifest input/root drift")
+            if manifest["project_root_identity"] != project_identity(runtime.root):
+                raise GoalFlowError("Run Manifest project-root identity drift")
+            telemetry = prepare_manifest_input_bindings(runtime, manifest, args.profile)
             if goal.get("assurance") is not None and not manifest["inputs"] and not manifest["outputs"]:
                 raise GoalFlowError("assured Runs require a non-empty manifest scope")
             manifest_ref, manifest_hash = runtime.object_write(manifest)
-            run = {"schema_version": 1, "record_type": "goalflow_run", "goal_id": args.goal_id, "stage_id": args.stage_id, "run_id": args.run_id, "objective": args.objective, "profile": args.profile, "actor_id": args.actor_id, "leaf_only": True, "writer": args.writer, "status": "prepared", "revision": 0, "manifest_ref": manifest_ref, "manifest_sha256": manifest_hash, "result_ref": None, "result_sha256": None, "retry_of": args.retry_of, "verifies_run_id": args.verifies_run_id}
+            run = {"schema_version": 1, "record_type": "goalflow_run", "goal_id": args.goal_id, "stage_id": args.stage_id, "run_id": args.run_id, "objective": args.objective, "profile": args.profile, "actor_id": args.actor_id, "leaf_only": True, "writer": args.writer, "status": "prepared", "revision": 0, "manifest_ref": manifest_ref, "manifest_sha256": manifest_hash, "result_ref": None, "result_sha256": None, "retry_of": args.retry_of, "verifies_run_id": args.verifies_run_id, "result_profile": args.result_profile}
             goal["runs"][args.run_id] = run
             stage["run_ids"].append(args.run_id)
+            response_result_profile = args.result_profile
         elif args.run_action == "start":
             run = goal["runs"].get(args.run_id)
             if not run or run["status"] != "prepared":
                 raise GoalFlowError("Run is not prepared")
             manifest = run_manifest(run, runtime)
-            if manifest_input_drift(runtime.root, manifest):
-                raise GoalFlowError("Run input drift")
+            verify_manifest_input_references(runtime, manifest, observe_files=True)
             if run["writer"]:
                 slot = state["writer_slot"]
                 if not slot or (slot["goal_id"], slot["stage_id"], slot["run_id"]) != (args.goal_id, args.stage_id, args.run_id):
                     raise GoalFlowError("writer slot does not match Run")
             run["status"] = "running"
             run["revision"] += 1
+            response_result_profile = run.get("result_profile")
         else:
             run = goal["runs"].get(args.run_id)
             if not run or run["status"] != "running":
                 raise GoalFlowError("Run is not running")
             result = read_json(Path(args.result).resolve(strict=True), max_bytes=MAX_RESULT_BYTES)
             validate_result(result, expected=(args.goal_id, args.stage_id, args.run_id))
+            validate_new_result_context(result, run.get("result_profile"))
             if goal.get("assurance") is not None:
                 for artifact in result.get("artifacts", []):
                     if not isinstance(artifact, str) or not artifact:
@@ -1855,11 +2738,28 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
             result_ref, result_hash = runtime.object_write(result)
             run["result_ref"] = result_ref
             run["result_sha256"] = result_hash
-            run["status"] = "awaiting_validation" if result["status"] == "needs_review" else result["status"]
+            response_binding = {"result_ref": result_ref, "result_sha256": result_hash, "result_bytes": len(canonical_bytes(result))}
+            response_result_profile = run.get("result_profile")
+            # A writer's implementation claim is never final workflow authority.
+            # Preserve the bound Result, but keep successful writers at the
+            # validation boundary until the applicable acceptance gate advances
+            # the Run.
+            run["status"] = (
+                "awaiting_validation"
+                if result["status"] == "needs_review" or (run["writer"] and result["status"] == "succeeded")
+                else result["status"]
+            )
             run["revision"] += 1
         goal["revision"] += 1
         runtime.commit_goal(state, goal, base_revision=base)
-    return {"status": args.run_action, "run_id": args.run_id, "revision": args.expected_revision + 1}
+    response = {"status": args.run_action, "run_id": args.run_id, "revision": args.expected_revision + 1}
+    if response_result_profile is not None:
+        response["result_profile"] = response_result_profile
+    if response_binding is not None:
+        response.update(response_binding)
+    if telemetry is not None:
+        response["telemetry"] = telemetry
+    return response
 
 
 def command_lock(args: argparse.Namespace) -> dict[str, Any]:
@@ -1884,7 +2784,17 @@ def command_lock(args: argparse.Namespace) -> dict[str, Any]:
             if not slot or (slot["goal_id"], slot["stage_id"], slot["run_id"]) != (args.goal_id, args.stage_id, args.run_id):
                 raise GoalFlowError("writer slot identity mismatch")
             goal = runtime.goal(state, args.goal_id)
-            if goal["runs"][args.run_id]["status"] not in {"awaiting_validation", "failed", "partial", "blocked"}:
+            run = goal["runs"].get(args.run_id)
+            if not run or run["stage_id"] != args.stage_id or not run["writer"]:
+                raise GoalFlowError("writer slot does not reference a writer Run")
+            releasable = run["status"] in {"awaiting_validation", "failed", "partial", "blocked"}
+            if run["status"] == "succeeded":
+                # Compatibility recovery for runtimes produced before successful
+                # writer checkpoints were normalized to awaiting_validation.
+                # Require the exact bound successful Result; assurance validation,
+                # snapshot, assessment, and approval gates remain unchanged.
+                releasable = run_result(run, runtime)["status"] == "succeeded"
+            if not releasable:
                 raise GoalFlowError("writer Run lacks checkpoint evidence")
             state["writer_slot"] = None
         else:
@@ -2189,6 +3099,29 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
     plan = read_json(Path(args.plan).resolve(strict=True))
     if plan.get("record_type") != "goalflow_migration_plan" or plan.get("project_root_identity") != project_identity(root):
         raise GoalFlowError("invalid migration plan or project identity")
+    migration_id = require_id(plan["migration_id"], "migration_id")
+    staging = root / f".codex-runtime.tmp-{migration_id}"
+    runtime_target = root / ".codex-runtime"
+    plan_sha256 = sha256_bytes(canonical_bytes(plan))
+    if args.migrate_action == "cutover":
+        if args.confirm_sha != plan_sha256:
+            raise GoalFlowError("migration plan confirmation mismatch")
+        try:
+            os.lstat(runtime_target)
+        except FileNotFoundError:
+            try:
+                os.lstat(staging)
+            except FileNotFoundError:
+                pass
+            else:
+                migration_recover_interrupted(root, staging, plan)
+        else:
+            state = Runtime(root).load()
+            migration = state.get("migration", {})
+            binding = migration.get("authority_binding", {})
+            if migration.get("status") != "active" or binding.get("migration_id") != migration_id or binding.get("plan_sha256") != plan_sha256:
+                raise GoalFlowError("runtime target belongs to a different or incomplete migration")
+            return {"status": "cutover", "authority": "goalflow", "recovered": True, "next_action": "normal GoalFlow operation"}
     observed, digest = snapshot_observation(root, plan.get("legacy_snapshot", []))
     if args.migrate_action == "attest-quiescence":
         snapshot = read_json(Path(args.snapshot).resolve(strict=True))
@@ -2200,16 +3133,15 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
         return attestation
     attestation = read_json(Path(args.attestation).resolve(strict=True))
     supplied = attestation.pop("attestation_sha256", None)
-    if supplied != sha256_bytes(canonical_bytes(attestation)) or attestation.get("plan_sha256") != sha256_bytes(canonical_bytes(plan)):
+    if supplied != sha256_bytes(canonical_bytes(attestation)) or attestation.get("plan_sha256") != plan_sha256:
         raise GoalFlowError("attestation confirmation or plan binding mismatch")
     if digest != plan.get("legacy_snapshot_sha256") or attestation.get("legacy_snapshot_sha256") != digest:
         raise GoalFlowError("drift_before_commit")
     if args.migrate_action == "preflight":
         return {"status": "eligible", "h1": digest, "observed": observed, "next_action": "stage"}
-    migration_id = require_id(plan["migration_id"], "migration_id")
-    staging = root / f".codex-runtime.tmp-{migration_id}"
     if args.migrate_action == "stage":
-        for target in (staging, root / ".codex-runtime"):
+        migration_cutover_entries(plan, observed)
+        for target in (staging, runtime_target):
             try:
                 os.lstat(target)
             except FileNotFoundError:
@@ -2221,11 +3153,17 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
         for directory in (staging, staging / "migration", staging / "migration" / "legacy", staging / "objects", staging / "objects" / "sha256"):
             secure_path_components(root, directory, expect_directory=True)
         for entry in observed:
-            source = contained_path(root, entry["path"], allow_missing=False)
-            destination = staging / "migration" / "legacy" / entry["path"]
+            migration_fault("stage_before_source_copy")
+            copied_observation, data = secure_migration_read(root, entry["path"])
+            if copied_observation != entry:
+                raise GoalFlowError(f"migration source drifted after H1: {entry['path']}")
+            destination = migration_staged_path(staging, entry["path"])
             destination.parent.mkdir(parents=True, exist_ok=True)
-            data = source.read_bytes()
             atomic_write(destination, data, refuse_existing=True)
+            verified, _ = secure_migration_read(root, destination.relative_to(root).as_posix())
+            if verified["sha256"] != entry["sha256"] or verified["bytes"] != entry["bytes"]:
+                raise GoalFlowError(f"migration staged bytes do not match H1: {entry['path']}")
+            migration_fault("stage_after_source_copy")
         atomic_json(staging / "migration" / "import-manifest.json", {"record_type": "goalflow_import_manifest", "migration_id": migration_id, "h1": digest, "sources": observed}, refuse_existing=True)
         secure_path_components(root, staging / "state.json", allow_missing=True)
         atomic_json(staging / "state.json", empty_runtime(root, f"migrated-{migration_id}"), refuse_existing=True)
@@ -2238,42 +3176,113 @@ def command_migrate(args: argparse.Namespace) -> dict[str, Any]:
         manifest = read_json(staging / "migration" / "import-manifest.json")
         candidate = read_json(staging / "state.json")
         validate_index(candidate, root)
-        if manifest.get("h1") != digest:
+        if manifest.get("h1") != digest or manifest.get("sources") != observed:
             raise GoalFlowError("staged migration H1 mismatch")
+        verify_staged_migration_sources(root, staging, observed)
         return {"status": "validated", "h1": digest, "next_action": "cutover"}
     if args.migrate_action == "cutover":
-        if args.confirm_sha != sha256_bytes(canonical_bytes(plan)):
-            raise GoalFlowError("migration plan confirmation mismatch")
         for path, is_directory in ((staging, True), (staging / "migration", True), (staging / "objects", True), (staging / "objects" / "sha256", True), (staging / "migration" / "import-manifest.json", False), (staging / "state.json", False)):
             secure_path_components(root, path, expect_directory=is_directory)
         manifest = read_json(staging / "migration" / "import-manifest.json")
-        if manifest.get("h1") != digest:
+        sources = manifest.get("sources")
+        if manifest.get("h1") != digest or sources != observed:
             raise GoalFlowError("drift_before_commit")
-        _, h2 = snapshot_observation(root, plan.get("legacy_snapshot", []))
-        if h2 != digest:
-            raise GoalFlowError("drift_before_commit")
-        checkpoint = contained_path(root, plan["legacy_checkpoint"], allow_missing=False)
-        tombstone = {"record_type": "goalflow_legacy_authority_tombstone", "status": "revoked", "migration_id": migration_id, "plan_sha256": sha256_bytes(canonical_bytes(plan)), "legacy_checkpoint_sha256": sha256_file(checkpoint), "validated_new_root_sha256": sha256_file(staging / "state.json")}
-        atomic_json(checkpoint, tombstone)
-        for route in sorted(plan.get("routing", []), key=lambda item: item["path"]):
-            route_path = contained_path(root, route["path"], allow_missing=False)
-            if sha256_file(route_path) != route["before_sha256"]:
-                raise GoalFlowError("quiescence_violation_after_H2")
-            atomic_write(route_path, route["after_text"].encode("utf-8"))
+        verify_staged_migration_sources(root, staging, sources)
+        checkpoint, routes = migration_cutover_entries(plan, sources)
+        by_path = {item["path"]: item for item in sources}
+        for raw in [checkpoint, *(item["path"] for item in routes)]:
+            current, _ = secure_migration_read(root, raw)
+            if current != by_path[raw]:
+                raise GoalFlowError("drift_before_commit")
+        for route in routes:
+            if by_path[route["path"]]["sha256"] != route["before_sha256"]:
+                raise GoalFlowError("routing before_sha256 does not match H1")
         state = read_json(staging / "state.json")
-        state["migration"] = {"status": "active", "authority_binding": {"migration_id": migration_id, "plan_sha256": sha256_bytes(canonical_bytes(plan)), "paths": [{"path": plan["legacy_checkpoint"], "sha256": sha256_file(checkpoint)}] + [{"path": item["path"], "sha256": sha256_file(contained_path(root, item["path"], allow_missing=False))} for item in plan.get("routing", [])]}, "mutation_count_since_cutover": 0}
+        validate_index(state, root)
+        validated_new_root_sha256 = sha256_file(staging / "state.json")
+        checkpoint_source = by_path[checkpoint]
+        tombstone = {
+            "record_type": "goalflow_legacy_authority_tombstone",
+            "status": "revoked",
+            "migration_id": migration_id,
+            "plan_sha256": plan_sha256,
+            "legacy_checkpoint_sha256": checkpoint_source["sha256"],
+            "validated_new_root_sha256": validated_new_root_sha256,
+        }
+        tombstone_bytes = canonical_bytes(tombstone)
+        binding_paths = [{"path": checkpoint, "sha256": sha256_bytes(tombstone_bytes)}] + [
+            {"path": item["path"], "sha256": sha256_bytes(item["after_bytes"])} for item in routes
+        ]
+        state["migration"] = {
+            "status": "active",
+            "authority_binding": {"migration_id": migration_id, "plan_sha256": plan_sha256, "paths": binding_paths},
+            "mutation_count_since_cutover": 0,
+        }
         atomic_json(staging / "state.json", state)
-        runtime_target = root / ".codex-runtime"
+        journal = {
+            "record_type": "goalflow_cutover_journal",
+            "migration_id": migration_id,
+            "plan_sha256": plan_sha256,
+            "h1": digest,
+            "phase": "prepared",
+            "originals": [{key: by_path[path][key] for key in ("path", "sha256", "bytes")} for path in [checkpoint, *(item["path"] for item in routes)]],
+            "replacements": binding_paths,
+        }
+        migration_write_journal(staging, journal, "prepared")
+        migration_fault("cutover_before_h2")
+        h2_observed, h2 = snapshot_observation(root, plan.get("legacy_snapshot", []))
+        if h2 != digest or h2_observed != sources:
+            raise GoalFlowError("drift_before_commit")
+        migration_fault("cutover_after_h2")
+        publication_durable = False
         try:
-            os.lstat(runtime_target)
-        except FileNotFoundError:
-            secure_path_components(root, runtime_target, allow_missing=True)
-        else:
-            raise GoalFlowError("runtime target appeared or became reparse-aliased during migration")
-        os.rename(staging, runtime_target)
-        Runtime(root).validate_layout()
-        fsync_dir(root)
-        return {"status": "cutover", "h1": digest, "h2": h2, "authority": "goalflow"}
+            migration_write_journal(staging, journal, "applying_routes")
+            for route in routes:
+                migration_fault("cutover_before_route_write")
+                atomic_write(root / PurePosixPath(route["path"]), route["after_bytes"])
+                written, _ = secure_migration_read(root, route["path"])
+                if written["sha256"] != sha256_bytes(route["after_bytes"]) or written["bytes"] != len(route["after_bytes"]):
+                    raise GoalFlowError("routing publication did not match prepared bytes")
+                migration_fault("cutover_after_route_write")
+            migration_write_journal(staging, journal, "revoking_checkpoint")
+            migration_fault("cutover_before_checkpoint_tombstone")
+            atomic_write(root / PurePosixPath(checkpoint), tombstone_bytes)
+            revoked, _ = secure_migration_read(root, checkpoint)
+            if revoked["sha256"] != sha256_bytes(tombstone_bytes) or revoked["bytes"] != len(tombstone_bytes):
+                raise GoalFlowError("legacy checkpoint tombstone did not match prepared bytes")
+            migration_fault("cutover_after_checkpoint_tombstone")
+            migration_write_journal(staging, journal, "ready_to_publish")
+            try:
+                os.lstat(runtime_target)
+            except FileNotFoundError:
+                secure_path_components(root, runtime_target, allow_missing=True)
+            else:
+                raise GoalFlowError("runtime target appeared or became reparse-aliased during migration")
+            migration_fault("publication_before_rename")
+            os.rename(staging, runtime_target)
+            migration_fault("publication_after_rename")
+            Runtime(root).load()
+            migration_fault("publication_after_validation")
+            fsync_dir(root)
+            publication_durable = True
+            migration_fault("publication_after_fsync")
+            return {"status": "cutover", "h1": digest, "h2": h2, "authority": "goalflow"}
+        except Exception as exc:
+            if publication_durable:
+                raise GoalFlowError("cutover committed durably; retry is idempotent") from exc
+            try:
+                if runtime_target.exists() and not staging.exists():
+                    os.rename(runtime_target, staging)
+                    fsync_dir(root)
+                if journal.get("phase") not in {"prepared", "rolled_back"}:
+                    refreshed = migration_restore_originals(root, staging, sources, [checkpoint, *(item["path"] for item in routes)])
+                    manifest["sources"] = refreshed
+                    atomic_json(staging / "migration" / "import-manifest.json", manifest)
+                atomic_json(staging / "state.json", empty_runtime(root, f"migrated-{migration_id}"))
+                migration_write_journal(staging, journal, "rolled_back")
+            except Exception as recovery_exc:
+                raise GoalFlowError(f"cutover failed and exact backups require recovery: {recovery_exc}") from exc
+            raise
     if args.migrate_action == "rollback":
         runtime = Runtime(root)
         state = runtime.load()
@@ -2360,7 +3369,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("inspect", "validate", "list-goals"):
         sub.add_parser(name)
-    recover = sub.add_parser("recover"); recover.add_argument("--goal-id")
+    recover = sub.add_parser("recover")
+    recover.add_argument("--goal-id")
+    recovery_view = recover.add_mutually_exclusive_group()
+    recovery_view.add_argument("--compact", action="store_true", help="compatibility alias for the default bounded recovery view")
+    recovery_view.add_argument("--legacy-full", dest="compatibility_full", action="store_true", help="explicitly request the pre-0.4 recovery projection")
+    outputs = sub.add_parser("outputs"); outputs.add_argument("--goal-id", required=True); outputs.add_argument("--offset", type=int, default=0); outputs.add_argument("--limit", type=int, default=50); outputs.add_argument("--view-digest")
     init = sub.add_parser("init"); init_sub = init.add_subparsers(dest="init_action", required=True)
     init_plan = init_sub.add_parser("plan"); init_plan.add_argument("--runtime-id", required=True)
     init_apply = init_sub.add_parser("apply"); init_apply.add_argument("--plan", required=True); init_apply.add_argument("--confirm-sha", required=True)
@@ -2381,6 +3395,7 @@ def build_parser() -> argparse.ArgumentParser:
     for flag in ("goal-id", "stage-id", "run-id", "objective", "actor-id", "manifest"):
         prepare.add_argument(f"--{flag}", required=True)
     prepare.add_argument("--profile", choices=sorted(AGENT_PROFILES), required=True)
+    prepare.add_argument("--result-profile", choices=sorted(RESULT_PROJECTION_LIMITS), default=DEFAULT_RESULT_PROFILE, help="pre-dispatch parent-facing Result budget; evidence must be selected explicitly")
     prepare.add_argument("--writer", action="store_true"); prepare.add_argument("--retry-of"); prepare.add_argument("--verifies-run-id"); prepare.add_argument("--expected-revision", type=int, required=True)
     start = run_sub.add_parser("start")
     for flag in ("goal-id", "stage-id", "run-id"): start.add_argument(f"--{flag}", required=True)
@@ -2422,7 +3437,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "init": return command_init(args)
-    if args.command in {"inspect", "validate", "list-goals", "recover"}: return command_read(args)
+    if args.command in {"inspect", "validate", "list-goals", "recover", "outputs"}: return command_read(args)
     if args.command == "goal": return command_goal(args)
     if args.command == "stage": return command_stage(args)
     if args.command == "run": return command_run(args)

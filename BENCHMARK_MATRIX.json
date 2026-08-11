@@ -1,0 +1,1435 @@
+{
+  "baseline": {
+    "baseline_id": "controlled-handoff-2026-08-05",
+    "definitions": {
+      "candidate_semantic_repeated_bytes": "Sum of input occurrences after the first occurrence of each content digest.",
+      "declared": "Stated by the controlled handoff or fixture; not independently remeasured here.",
+      "derived": "Computed from controlled values using the named formula.",
+      "erroneously_included_git_metadata_entry_count": "Count of .git metadata entries erroneously included in the controlled prior packaging failure.",
+      "handoff_semantic_repeated_bytes": "166638 bytes attributed to goalflow.py in each of four isolated Run manifests, as stated by the controlled prompt.",
+      "measured": "Directly counted in controlled manifests or by the local benchmark clock.",
+      "unavailable": "Not present in controlled evidence and intentionally not inferred."
+    },
+    "metrics": {
+      "compact_recovery_bytes": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "control_record_bytes": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "elapsed_ns": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "erroneously_included_git_metadata_entry_count": {
+        "provenance": "declared",
+        "value": 213
+      },
+      "manifest_file_count": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Terra/medium",
+          "Sol/high",
+          "Terra/medium",
+          "Terra/high"
+        ]
+      },
+      "run_count": {
+        "provenance": "declared",
+        "value": 4
+      },
+      "semantic_repeated_bytes": {
+        "provenance": "derived",
+        "value": 666552
+      },
+      "semantic_total_bytes": {
+        "provenance": "measured",
+        "value": 895396
+      },
+      "semantic_unique_bytes": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "validation_strength": {
+        "provenance": "declared",
+        "value": "independent"
+      }
+    },
+    "non_claims": {
+      "live_cost": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "live_model_quality": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "live_quota": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "service_latency": {
+        "provenance": "unavailable",
+        "value": null
+      },
+      "token_usage": {
+        "provenance": "unavailable",
+        "value": null
+      }
+    },
+    "record_type": "goalflow_efficiency_baseline",
+    "schema_version": 1,
+    "source": {
+      "document": "GPTPRO_REVIEW_PROMPT.md",
+      "limitations": [
+        "This is controlled historical handoff evidence, not a rerun by the benchmark harness.",
+        "The four semantic byte counts are not one parent context and are not token counts.",
+        "Exact end-to-end elapsed time and control-record bytes were not persisted.",
+        "The repeated-source value follows the handoff's aggregate attribution definition and is not the candidate gate's deduplicated excess-byte definition."
+      ],
+      "scope": "Four isolated child contexts used to prepare, review, revise, and validate the handoff package",
+      "section": "The real Run efficiency case"
+    }
+  },
+  "record_type": "goalflow_efficiency_benchmark",
+  "reproducibility": {
+    "elapsed_ns": "locally measured and excluded from structural_digest",
+    "network_or_model_calls": false,
+    "structural_fields": "deterministic"
+  },
+  "rows": [
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "markdown_checksum"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 258
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 29083
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 6
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 12
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 6
+        }
+      },
+      "case_id": "EFF-01",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Executor/low",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "simple",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "vcs_safe_packaging"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 317
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 7
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 21750
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 7
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 14
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 7
+        }
+      },
+      "case_id": "EFF-02",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Executor/low",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "simple",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "read_only_review"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 266
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 13500
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 12
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 24
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 12
+        }
+      },
+      "case_id": "EFF-03",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Reviewer/low",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "simple",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "immutable_input_reuse"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 342
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 11916
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 4096
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 8192
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 4096
+        }
+      },
+      "case_id": "EFF-04",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Executor/medium",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "complex",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "homogeneous_batch"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 284
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 3
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 11542
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 14
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 28
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 14
+        }
+      },
+      "case_id": "EFF-05",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Executor/medium",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "complex",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "retry_lock_coordination"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 455
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 11500
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 3
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 3
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 24
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 36
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 12
+        }
+      },
+      "case_id": "EFF-06",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Executor/medium",
+          "Executor/medium",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "complex",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "compact_terminal_handoff"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 83
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 350
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 12708
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 15
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 30
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 15
+        }
+      },
+      "case_id": "EFF-07",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Explorer/high",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "deep",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "route_calibration_low"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 277
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 8417
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 4
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 8
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 4
+        }
+      },
+      "case_id": "EFF-08-L",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Executor/low",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "simple",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "route_calibration_medium"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 291
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 8500
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 7
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 14
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 7
+        }
+      },
+      "case_id": "EFF-08-M",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Planner/medium",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "complex",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "route_calibration_high"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 401
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 1
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 10000
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 3
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 3
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 10
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 15
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 5
+        }
+      },
+      "case_id": "EFF-08-H",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Planner/high",
+          "Executor/high",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "deep",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    },
+    {
+      "before": {
+        "compact_recovery_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "control_record_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "discovery_scan_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "elapsed_ns": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "manifest_file_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "run_count": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_total_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "semantic_unique_bytes": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "behaviors": [
+        "dual_control_fail_closed"
+      ],
+      "candidate": {
+        "compact_recovery_bytes": {
+          "provenance": "derived",
+          "value": 0
+        },
+        "control_record_bytes": {
+          "provenance": "derived",
+          "value": 437
+        },
+        "discovery_scan_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "elapsed_ns": {
+          "provenance": "measured",
+          "value": 10083
+        },
+        "manifest_file_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "run_count": {
+          "provenance": "derived",
+          "value": 2
+        },
+        "semantic_repeated_bytes": {
+          "provenance": "derived",
+          "value": 10
+        },
+        "semantic_total_bytes": {
+          "provenance": "derived",
+          "value": 20
+        },
+        "semantic_unique_bytes": {
+          "provenance": "derived",
+          "value": 10
+        }
+      },
+      "case_id": "EFF-09",
+      "failures": [],
+      "model_assignments": {
+        "provenance": "declared",
+        "value": [
+          "Planner/high",
+          "Validator/high"
+        ]
+      },
+      "non_claims": {
+        "live_cost": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_model_quality": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "live_quota": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "service_latency": {
+          "provenance": "unavailable",
+          "value": null
+        },
+        "token_usage": {
+          "provenance": "unavailable",
+          "value": null
+        }
+      },
+      "status": "pass",
+      "tier": "deep",
+      "validation_strength": {
+        "provenance": "derived",
+        "value": "independent"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "status": "pass",
+  "structural_digest": "94c9907d082012b966849f72c788188b011555c21b4a9b71579bb1773ed050eb",
+  "summary": {
+    "behavior_coverage": [
+      "compact_terminal_handoff",
+      "dual_control_fail_closed",
+      "homogeneous_batch",
+      "immutable_input_reuse",
+      "markdown_checksum",
+      "read_only_review",
+      "retry_lock_coordination",
+      "route_calibration_high",
+      "route_calibration_low",
+      "route_calibration_medium",
+      "vcs_safe_packaging"
+    ],
+    "case_count": 11,
+    "failed": 0,
+    "floor": 8,
+    "passed": 11,
+    "tier_counts": {
+      "complex": 4,
+      "deep": 3,
+      "simple": 4
+    }
+  }
+}

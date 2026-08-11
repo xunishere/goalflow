@@ -1,7 +1,7 @@
 {
   "name": "goalflow",
-  "version": "0.4.0",
-  "description": "Deterministic Goal/Stage/Run orchestration with recoverable task records and immutable snapshot assurance.",
+  "version": "0.4.0+codex.20260811025150",
+  "description": "Deterministic Goal/Stage/Run orchestration with recoverable task records, bounded parent-context handoffs, and immutable snapshot assurance.",
   "author": {
     "name": "Local developer"
   },
@@ -14,16 +14,17 @@
   ],
   "interface": {
     "displayName": "GoalFlow",
-    "shortDescription": "Run recoverable Goal/Stage/Run workflows.",
-    "longDescription": "GoalFlow provides one deterministic local CLI for bounded Goal/Stage/Run workflows, recoverable task records, content-addressed snapshots, validation, assessment, and approval.",
+    "shortDescription": "Run recoverable, context-bounded workflows.",
+    "longDescription": "GoalFlow provides one deterministic local CLI for bounded Goal/Stage/Run workflows, recoverable task records, deduplicated parent-context handoffs, content-addressed snapshots, validation, assessment, and approval.",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [
       "Workflow",
       "Local state",
       "Task recovery",
+      "Bounded context",
       "Validation"
     ],
-    "defaultPrompt": "Use GoalFlow to inspect or advance this project's bounded workflow."
+    "defaultPrompt": "Use GoalFlow to inspect or advance this project's workflow while keeping the parent context deduplicated and bounded."
   }
 }

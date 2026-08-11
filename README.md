@@ -1,6 +1,6 @@
 # GoalFlow
 
-GoalFlow is one local, dependency-free workflow product for Pi and Codex. It combines deterministic Goal/Stage/Run orchestration with recoverable per-task execution records; both hosts use the same Python core and the same `goalflow` CLI.
+GoalFlow is one local, dependency-free workflow product. It combines deterministic Goal/Stage/Run orchestration, recoverable per-task execution records, and bounded parent-context handoffs through one Python core and CLI; host-specific adapters are optional entry points.
 
 GoalFlow is not a scheduler and installs no daemon, hook, MCP server, dispatcher, or custom agent. No license file is currently included.
 
@@ -93,9 +93,13 @@ python3 scripts/goalflow.py --project-root /path/to/project init apply \
   --plan /tmp/goalflow-init.json --confirm-sha <plan_sha256>
 ```
 
-The existing `.codex-runtime` format and commands remain compatible. Every mutation uses `--expected-revision` and fails closed on stale state, drift, identity mismatch, unsafe paths, secrets, or lock anomalies. `inspect`, `validate`, `list-goals`, and `recover` are bounded reads.
+The existing `.codex-runtime` format and commands remain compatible. Every new Run selects a parent-facing Result projection before dispatch: `control` (the 2 KiB default), `decision` (8 KiB), or explicit/on-demand `evidence` (16 KiB). Evidence expands structured item/reference capacity, not long excerpts; known embedded payload carriers fail closed. Full reports remain Run artifacts; checkpoint responses return only the Result reference, digest, byte count, and selected profile. Runs created before this field remain on the legacy Result validation path. Every mutation uses `--expected-revision` and fails closed on stale state, drift, identity mismatch, unsafe paths, secrets, or lock anomalies. If `plan/orchestration/state.json` exists, initialization refuses to create a second authority. An initialized runtime also fails closed unless that exact legacy checkpoint is hash-bound by an active or incident migration; Codex task-root discovery applies the same guard.
+
+`inspect`, `validate`, `list-goals`, `recover`, and `outputs --goal-id <id>` are read operations. Plain `recover` is now the 8 KiB bounded view; `--compact` is a compatibility alias, while `--legacy-full` explicitly requests the pre-0.4 fields. It reports one current Run only when unambiguous and emits a terminal handoff capsule recommending a new host task or session. `outputs` exposes only metadata for project deliverables from the current policy-accepted assurance snapshot; legacy-v1 uses its explicit independent acceptance record. It returns pages capped at 32 KiB with `--offset`/`--limit`; every page after the first must repeat the prior page's `view_digest`, so a changed accepted view fails closed instead of duplicating or skipping entries. Inputs, run artifacts, claimed evidence, logs, and object-store paths are excluded.
 
 New Goals use assurance format 2 and the built-in `paper-review-v1` policy unless an explicit content-addressed custom policy is supplied. Required validation, immutable snapshots, advisory assessment, and final human self-attestation remain the success authority. A caller-written passed check or completed task cannot bypass these gates. Legacy GoalFlow v1 remains behind explicit compatibility and migration entry points.
+
+Keep homogeneous micro-fixes with one observable objective, one exact target set, and shared checks in one Executor Run. Format 2 keeps this as orchestration guidance rather than adding a second batch schema; validation, snapshot, assessment, and approval remain the authoritative gates.
 
 See `skills/goalflow/references/` for the runtime contract, roles, assurance, layout, and legacy control-plane migration boundary.
 
@@ -108,4 +112,15 @@ python3 scripts/goalflow.py --help
 python3 scripts/goalflow.py task --help
 ```
 
-Pi package smoke tests should use `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `PI_OFFLINE=1`, and a temporary working directory, snapshot those config directories before/after, and exercise the registered tool through isolated RPC/provider plumbing. The extension uses Pi's official 50 KiB/2,000-line truncation helpers and does not impose a generic hard process timeout. Do not test against real Pi configuration or an active task store.
+Pi package smoke tests should use `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `PI_OFFLINE=1`, and a temporary working directory, snapshot those config directories before/after, and exercise the registered tool through isolated RPC/provider plumbing. The extension uses Pi's official truncation helpers, caps model-facing task output at 8 KiB/200 lines while retaining full output by locator, and does not impose a generic hard process timeout. Do not test against real Pi configuration or an active task store.
+
+## Deterministic source packaging
+
+Build a lightweight, offline source ZIP without VCS metadata, caches, build products, GoalFlow/Codex control-plane history, or recognized secret-bearing files:
+
+```bash
+python3 scripts/goalflow_pack.py --source /path/to/goalflow --output /path/to/goalflow.zip
+python3 tests/test_goalflow_pack.py
+```
+
+The packer always emits one safe top-level root with fixed ordering and metadata, so identical safe inputs produce byte-identical ZIPs and SHA-256 values. It fails closed on unsafe names, traversal/absolute archive forms, symbolic links/reparse points, hard-link or case aliases, and special files. Packaging is an export only: it does not weaken or replace GoalFlow's normal identity, input-hash, writer-lock, validation, snapshot, assessment, or approval gates. See [packaging guidance](skills/goalflow/references/packaging.md).

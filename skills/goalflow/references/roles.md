@@ -10,7 +10,11 @@
 | Reviewer | Read-only semantic review | Findings and recommendation |
 | Validator | Legacy-v1 compatibility check | Legacy verdict only |
 
-Profiles describe capabilities, not installed identities. GoalFlow does not add custom agent files or authenticate a process. Leaves stay within the Manifest, do not re-delegate, and return bounded records.
+Profiles describe capabilities, not installed identities. GoalFlow does not add custom agent files or authenticate a process. Every leaf starts from the bounded Run/Manifest packet rather than inherited full history, stays within the Manifest, does not re-delegate, and returns the preselected `control`, `decision`, or explicit `evidence` projection under [parent-context.md](parent-context.md).
+
+An Executor should own one homogeneous bounded implementation Run: one observable objective, one exact target set, and shared checks. Small corrections found before validation remain in that Run; a new Run is reserved for a materially different attempt or rework after an actual revise decision. This grouping is workflow guidance and adds no alternate batch record to the strict format-2 schemas.
+
+For direct document or image content, use an Executor leaf for mutation and a Reviewer leaf for read-only inspection under [artifact-context.md](artifact-context.md). The parent never substitutes for an unavailable leaf.
 
 ## Assurance actors
 

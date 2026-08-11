@@ -43,6 +43,8 @@ Schema v2 is documented in `assets/task-state.schema.json`. The optional `goalfl
 
 Steps and artifacts use fixed object shapes. Step transitions are `pending -> running|skipped|canceled`, `running -> blocked|done|failed|canceled`, and `blocked -> running|failed|canceled`; terminal steps cannot be rewritten or regressed. Task `done` requires every step to be `done`, `skipped`, or `canceled`. Pending steps have null timestamps, active steps have `started_at`, completed terminal steps have `completed_at`, and runtime validation enforces `created_at <= heartbeat_at <= updated_at` plus step/artifact/blocker/error timestamp ordering. `heartbeat_at` is liveness evidence, not ownership authority and not permission to steal a lock.
 
+Task state is a recovery capsule, not a transcript. New CLI writes restrict titles and step names to 512 UTF-8 bytes, summaries to 1200 bytes, step notes and blocker/error action text to 600 bytes, and artifact descriptions to 512 bytes; all are single-line. Existing schema-v2 records remain readable under the older broad schema limits. Put detailed observations, copied text, command output, and historical explanation in an artifact, then keep only one current canonical statement in task state.
+
 ```bash
 python scripts/goalflow.py task --task-root /safe/task-store step docs-audit Inventory --status running
 python scripts/goalflow.py task --task-root /safe/task-store step docs-audit Inventory \
@@ -78,9 +80,11 @@ An observation proves only its layer. No ICMP reply does not prove an address is
 ## Doctor and status
 
 ```bash
-python scripts/goalflow.py task --task-root /safe/task-store status --stale-after 3600
+python scripts/goalflow.py task --task-root /safe/task-store status docs-audit --stale-after 3600
 python scripts/goalflow.py task --task-root /safe/task-store doctor --stale-after 3600
 ```
+
+Use exact-task `status` for routine parent recovery. Root-wide status and `doctor` can legitimately produce many findings; run them in a bounded diagnostic leaf when the result may be large, store full findings as an artifact, and return only counts, blocker codes, and the artifact reference to the parent.
 
 `doctor` exits 1 when it finds stale running tasks, missing/invalid state, duplicate stored task IDs, schema problems, missing or drifted registered artifacts, unregistered files, resource-budget exhaustion, or I/O failures beneath `artifacts/`. It diagnoses a held lock with its bounded owner record and distinguishes malformed and unsafe lock paths. It is read-only and never deletes a lock.
 

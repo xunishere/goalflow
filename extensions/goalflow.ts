@@ -17,6 +17,8 @@ import {
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const cli = join(packageRoot, "scripts", "goalflow.py");
 const python = process.env.GOALFLOW_PYTHON || (process.platform === "win32" ? "python" : "python3");
+const PARENT_MAX_BYTES = 8 * 1024;
+const PARENT_MAX_LINES = 200;
 
 async function runGoalFlow(pi: ExtensionAPI, cwd: string, args: string[], signal?: AbortSignal) {
   // Do not impose a generic hard timeout: forced process-tree termination can leave a non-lease lock.
@@ -26,8 +28,8 @@ async function runGoalFlow(pi: ExtensionAPI, cwd: string, args: string[], signal
 
 async function boundedToolOutput(output: string, keep: "head" | "tail") {
   const truncation = (keep === "head" ? truncateHead : truncateTail)(output, {
-    maxBytes: DEFAULT_MAX_BYTES,
-    maxLines: DEFAULT_MAX_LINES,
+    maxBytes: PARENT_MAX_BYTES,
+    maxLines: PARENT_MAX_LINES,
   });
   let text = truncation.content;
   let fullOutputPath: string | undefined;
@@ -45,7 +47,7 @@ async function boundedToolOutput(output: string, keep: "head" | "tail") {
 const goalflowTaskTool = (pi: ExtensionAPI) => defineTool({
   name: "goalflow_task",
   label: "GoalFlow Task",
-  description: `Run a bounded GoalFlow native task-record operation. Arguments are argv tokens after goalflow task. Output is explicitly truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}; a truncated result includes a full-output path. Task done never means Goal/Stage/Run acceptance.`,
+  description: `Run a bounded GoalFlow native task-record operation. Arguments are argv tokens after goalflow task. Parent-facing output is explicitly truncated to ${PARENT_MAX_LINES} lines or ${formatSize(PARENT_MAX_BYTES)}; a truncated result includes a full-output path. Task done never means Goal/Stage/Run acceptance.`,
   parameters: Type.Object({
     arguments: Type.Array(Type.String({ maxLength: 4096 }), {
       minItems: 1,

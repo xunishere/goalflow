@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/xunishere/goalflow/assets/task-state.schema.json",
   "title": "GoalFlow recoverable subagent task state",
+  "$comment": "The schema retains broad read compatibility for existing v2 records. New CLI writes apply stricter single-line parent-context budgets documented in docs/task-records.md.",
   "type": "object",
   "additionalProperties": false,
   "required": [
