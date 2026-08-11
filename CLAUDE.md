@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Agent guidance for working **on the GoalFlow repository itself**. For guidance GoalFlow ships **to downstream projects**, see [`templates/pi/AGENTS.md`](templates/pi/AGENTS.md). For the runtime contract, see [`skills/goalflow/SKILL.md`](skills/goalflow/SKILL.md) and [`skills/goalflow/references/`](skills/goalflow/references/).
+Agent guidance for working **on the GoalFlow repository itself**. For optional Pi guidance that a user may explicitly deploy **to downstream projects**, see [`templates/pi/AGENTS.md`](templates/pi/AGENTS.md) and [`templates/pi/README.md`](templates/pi/README.md). For the runtime contract, see [`skills/goalflow/SKILL.md`](skills/goalflow/SKILL.md) and [`skills/goalflow/references/`](skills/goalflow/references/).
 
 ## What this repository is
 
@@ -9,6 +9,8 @@ GoalFlow is one local, dependency-free workflow product. It combines determinist
 GoalFlow is **not** a scheduler. It installs no daemon, hook, MCP server, dispatcher, or custom agent. No license file is currently included.
 
 **Requires Python 3.11+** (the core uses `datetime.UTC`); there is no third-party runtime dependency. Verify the interpreter before concluding that a CLI invocation is broken: on a host whose default `python3` is older, `import goalflow_tasks` fails at `from datetime import UTC`. Name a newer interpreter explicitly (`python3.13 scripts/goalflow.py ...`) or set `GOALFLOW_PYTHON` for the Pi extension.
+
+Native CPython on Windows lacks the secure `dir_fd`/no-follow descriptor combination required by this commit's task-store I/O, so task operations that open a store fail closed. Git Bash does not change Python's capabilities. Run task/runtime operations in a validated POSIX Python/filesystem environment; basic manifest/help/host-loading success on Windows is not end-to-end evidence. See the Pi/Codex platform sections.
 
 ## Layout
 
@@ -23,10 +25,10 @@ GoalFlow is **not** a scheduler. It installs no daemon, hook, MCP server, dispat
 | `.claude-plugin/plugin.json` | Claude Code plugin manifest |
 | `.claude-plugin/marketplace.json` | Claude Code marketplace entry (repo doubles as its own marketplace) |
 | `CLAUDE.md` | This file — repository-level agent guidance, auto-loaded by Claude Code |
-| `AGENT.md` | Pointer to `CLAUDE.md` for agents following the `AGENTS.md` convention |
+| `AGENT.md` | Singular contributor-facing pointer to `CLAUDE.md`; not a deployed `AGENTS.md` |
 | `assets/schemas/` | JSON schemas for goal, stage, run, snapshot, validation, approval records |
-| `templates/pi/` | Project-facing planner/subagent templates |
-| `docs/` | Architecture, task records, task migration, Pi usage, roadmap |
+| `templates/pi/` | Optional Pi planner/subagent source templates; manual deployment only |
+| `docs/` | Architecture, task records/migration, Pi/Codex deployment, roadmap |
 | `tests/` | `unittest` suites for both core scripts |
 
 All three manifests point at the same `./skills/` directory. A change to `SKILL.md` changes behavior on every host — do not fork it per host.
@@ -35,18 +37,18 @@ All three manifests point at the same `./skills/` directory. A change to `SKILL.
 
 ### Pi package
 
-Pi reads the root `package.json` manifest and loads `extensions/goalflow.ts` plus `skills/goalflow/SKILL.md`:
+Pi reads the root `package.json` manifest and loads only `extensions/goalflow.ts` plus `skills/`:
 
 ```bash
-pi -e /path/to/goalflow                 # isolated trial
-pi install git:github.com/xunishere/goalflow
+pi -e <absolute-path-to-goalflow>
+pi install git:github.com/xunishere/goalflow@<reviewed-ref>
 ```
 
-The extension registers `/goalflow` and the `goalflow_task` tool. Both delegate to `scripts/goalflow.py`. Pi project trust rules apply. GoalFlow never writes Pi settings, credentials, sessions, or user configuration.
+The extension registers `/goalflow` and the `goalflow_task` tool. Both delegate to `scripts/goalflow.py`. Pi project trust rules apply. `templates/pi/` is not a package resource: a user must review/merge it separately, and Pi's official subagent example is an external prerequisite. GoalFlow runtime never writes Pi settings, credentials, sessions, context files, or templates; the explicit `pi install` command does write host package settings. See [`docs/pi.md`](docs/pi.md) and [`templates/pi/README.md`](templates/pi/README.md).
 
 ### Codex plugin
 
-`.codex-plugin/plugin.json` loads the same GoalFlow skill and core. Install `goalflow@personal` from the configured personal marketplace, then restart Codex or begin a new session.
+`.codex-plugin/plugin.json` declares the shared skill and interface metadata, not a marketplace or installer. The repository has no Codex marketplace manifest. Register a reviewed local checkout in a host-owned personal/local marketplace, install `goalflow@<actual-marketplace-name>`, then start a new thread. Do not assume the marketplace is named `personal`. Plugin installation does not create `.codex-runtime`, install agents, or alter projects. See [`docs/codex.md`](docs/codex.md).
 
 ### Claude Code plugin
 
@@ -147,4 +149,4 @@ Pi package smoke tests should use `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSIO
 
 ## Further reading
 
-[architecture](docs/architecture.md) · [AI orchestration roadmap](docs/ai-orchestration-roadmap.md) · [task records](docs/task-records.md) · [task migration](docs/task-migration.md) · [Pi usage](docs/pi.md) · [runtime contract](skills/goalflow/references/contract.md) · [roles](skills/goalflow/references/roles.md) · [assurance](skills/goalflow/references/assurance.md) · [runtime layout](skills/goalflow/references/runtime-layout.md) · [migration boundary](skills/goalflow/references/migration.md)
+[architecture](docs/architecture.md) · [AI orchestration roadmap](docs/ai-orchestration-roadmap.md) · [task records](docs/task-records.md) · [task migration](docs/task-migration.md) · [Pi deployment](docs/pi.md) · [Pi templates](templates/pi/README.md) · [Codex deployment](docs/codex.md) · [runtime contract](skills/goalflow/references/contract.md) · [roles](skills/goalflow/references/roles.md) · [assurance](skills/goalflow/references/assurance.md) · [runtime layout](skills/goalflow/references/runtime-layout.md) · [migration boundary](skills/goalflow/references/migration.md)

@@ -8,26 +8,38 @@ GoalFlow is not a scheduler and installs no daemon, hook, MCP server, dispatcher
 
 Python 3.11 or newer (the core uses `datetime.UTC`). There is no third-party runtime dependency. If the default `python3` on `PATH` is older, name a newer interpreter explicitly — `python3.13 scripts/goalflow.py ...` — or set `GOALFLOW_PYTHON` for the Pi extension.
 
+At this commit, native CPython on Windows can run basic JSON/help/host-loading checks but lacks the secure `dir_fd`/no-follow descriptor combination required for GoalFlow task-store I/O; those operations fail closed. Use a validated POSIX Python/filesystem environment for task/runtime operations and read the platform boundaries in the [Pi](docs/pi.md#platform-and-task-store-limitations) or [Codex](docs/codex.md#platform-and-security-limits) guide.
+
 ## Host entry points
+
+Host deployment has distinct source, registration/installation, loading, template, and project-runtime layers. A file in the repository is not proof that a host installed or loaded it.
 
 ### Pi package
 
-Pi reads the root `package.json` manifest and loads `extensions/goalflow.ts` plus `skills/goalflow/SKILL.md`:
+Pi reads the root `package.json` manifest and loads only `extensions/goalflow.ts` plus `skills/`:
 
 ```bash
-pi -e /path/to/goalflow                 # isolated trial
-pi install git:github.com/xunishere/goalflow
+pi -e <absolute-path-to-goalflow>                         # temporary trial
+pi install git:github.com/xunishere/goalflow@<reviewed-ref>
 ```
 
-The extension registers `/goalflow` and the `goalflow_task` tool. Both delegate to `scripts/goalflow.py`; the skill also documents direct CLI use. Pi project trust rules apply. GoalFlow never writes Pi settings, credentials, sessions, or user configuration.
+The extension registers `/goalflow` and the `goalflow_task` tool; both delegate to `scripts/goalflow.py`. [`templates/pi/`](templates/pi/) is a separate set of optional, manually deployed planner/agent policies. `pi install` does not copy those templates or install Pi's official subagent example, which is a separate prerequisite. Pi project trust rules apply. See the detailed [Pi deployment guide](docs/pi.md) and [template deployment guide](templates/pi/README.md).
+
+GoalFlow runtime code never writes Pi settings, credentials, sessions, context files, or templates. The explicit `pi install` host command does add the package source to user or project settings.
 
 ### Codex plugin
 
-The existing `.codex-plugin/plugin.json` entry loads the same GoalFlow skill and core. Install `goalflow@personal` from the configured personal marketplace, then restart Codex or begin a new session. Plugin installation itself does not alter projects.
+[`.codex-plugin/plugin.json`](.codex-plugin/plugin.json) declares the shared `skills/` directory and interface metadata. It declares no hook, MCP server, app, custom agent, marketplace, or installer. This repository does not contain a Codex marketplace manifest, so a reviewed local checkout must first be registered in a host-owned personal/local marketplace. Install it using the marketplace's actual name, then start a new thread:
+
+```bash
+codex plugin add goalflow@<marketplace-name>
+```
+
+`goalflow@personal` is valid only when the configured marketplace is actually named `personal` and points at the reviewed checkout. Plugin installation itself does not alter projects; `.codex-runtime` initialization remains explicit. See the detailed [Codex deployment guide](docs/codex.md).
 
 ### Claude Code plugin
 
-`.claude-plugin/plugin.json` loads the same GoalFlow skill and core, and `.claude-plugin/marketplace.json` lets the repository act as its own single-plugin marketplace:
+`.claude-plugin/plugin.json` loads the same skill and core, and `.claude-plugin/marketplace.json` lets the repository act as its own single-plugin marketplace:
 
 ```bash
 claude plugin marketplace add xunishere/goalflow    # or a local clone path
@@ -36,7 +48,7 @@ claude plugin install goalflow@goalflow
 
 Restart Claude Code or begin a new session afterwards — plugins are loaded at session start, so a running session will not pick up a freshly installed one. The skill invokes `python3 <plugin-root>/scripts/goalflow.py` directly, so no shell wrapper named `goalflow` is required. Plugin installation itself does not alter projects, and GoalFlow registers no command, hook, agent, or MCP server.
 
-Repository-level agent guidance lives in [CLAUDE.md](CLAUDE.md), which Claude Code loads automatically when this repository is the working directory; [AGENT.md](AGENT.md) points at the same file for agents that follow the `AGENTS.md` convention.
+Repository-level agent guidance lives in [CLAUDE.md](CLAUDE.md), which Claude Code loads automatically when this repository is the working directory. The singular [AGENT.md](AGENT.md) is a contributor-facing pointer, not a deployed `AGENTS.md`; downstream Pi planner guidance is the manually deployed [`templates/pi/AGENTS.md`](templates/pi/AGENTS.md).
 
 ## Recoverable task records
 
@@ -80,7 +92,7 @@ python3 scripts/goalflow.py task --task-root /path/to/copied-store migrate
 python3 scripts/goalflow.py task --task-root /path/to/copied-store migrate --apply
 ```
 
-See [architecture](docs/architecture.md), the [AI Orchestration Roadmap](docs/ai-orchestration-roadmap.md), [task records](docs/task-records.md), [task migration](docs/task-migration.md), and [Pi usage](docs/pi.md).
+See [architecture](docs/architecture.md), the [AI Orchestration Roadmap](docs/ai-orchestration-roadmap.md), [task records](docs/task-records.md), [task migration](docs/task-migration.md), the [Pi deployment guide](docs/pi.md), the [Pi template guide](templates/pi/README.md), and the [Codex deployment guide](docs/codex.md).
 
 ## Goal/Stage/Run runtime
 

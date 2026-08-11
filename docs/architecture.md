@@ -9,8 +9,11 @@ GoalFlow has one product surface and one core CLI: `scripts/goalflow.py`.
 - `.codex-runtime`: existing project-local Goal/Stage/Run checkpoint and immutable objects. Its format is not moved for Pi.
 - task store: one directory per delegated task, each with its own `state.json`, `artifacts/`, and mutation lock.
 - `skills/goalflow`: shared host instructions.
-- `.codex-plugin/plugin.json`: Codex host entry.
+- `.codex-plugin/plugin.json`: Codex plugin manifest; marketplace registration and installation are separate host layers.
 - `package.json` + `extensions/goalflow.ts`: Pi package/extension entry.
+- `templates/pi/`: optional planner/agent policy source requiring explicit review and deployment; not a runtime entry.
+
+See the [Pi deployment guide](pi.md), [Pi template guide](../templates/pi/README.md), and [Codex deployment guide](codex.md) for source/deployment/loading evidence boundaries.
 
 ## Association and authority
 
@@ -28,4 +31,6 @@ Task roots are independent of `.codex-runtime/state.json`; old GoalFlow projects
 
 Both layers use bounded JSON, atomic replacement, explicit non-lease locks, and fail-closed link/reparse checks. Task state additionally bounds strings, arrays, recursive extensions, direct task enumeration, artifact traversal, and doctor hashing. Task artifacts are content hashed and diagnosed for drift. Catchable termination cleans only a PID/nonce-owned lock; crash locks are retained and `doctor` reports held/malformed/unsafe locks and owner data without automatic deletion. The Pi model-facing tool uses Pi's truncation helpers with an 8 KiB/200-line GoalFlow control projection, saves truncated full output separately, and imposes no generic forced timeout.
 
-Non-migration commands require directory name and `state.task_id` equality. Migration uses exact-byte concurrency guards and is the explicit repair path. Task/step transitions are closed and timestamp ordered; task `done` requires all steps in allowed completion terminals. Python's portable filesystem APIs cannot make directory traversal race-proof against a malicious same-account writer; task/runtime stores must be writable only by trusted principals. Directory fsync is best effort on filesystems that do not support it.
+Non-migration commands require directory name and `state.task_id` equality. Migration uses exact-byte concurrency guards and is the explicit repair path. Task/step transitions are closed and timestamp ordered; task `done` requires all steps in allowed completion terminals.
+
+Secure task-store traversal in this commit requires POSIX-style `dir_fd`, `O_DIRECTORY`, and `O_NOFOLLOW` support. Native CPython on Windows lacks that combination and fails closed before task-store I/O; basic host loading/help success is not runtime support. On supported POSIX environments, filesystem APIs still cannot make traversal race-proof against a malicious same-account writer, so task/runtime stores must be writable only by trusted principals. Directory fsync is best effort only for explicitly unsupported operations.
