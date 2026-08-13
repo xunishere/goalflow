@@ -5,8 +5,8 @@
 - A real migration of project authority, real H1/H2 capture, real stale-writer fencing, or rollback after production cutover.
 - Windows reparse-point and Linux filesystem execution; the final suite ran on the local macOS host only.
 - Malicious administrator, compromised kernel, network filesystem, storage-controller, power-loss, and filesystem-corruption threat models.
-- Live model calls, empirical Terra/Sol quality comparison, service latency, quota, price, cost, token accounting, or authenticated usage telemetry.
-- Active-plugin installation, marketplace update, host configuration, hooks, MCP, daemon, queue, scheduler, or route-skill integration.
+- Live model calls, empirical Terra/Sol quality comparison, live host-capacity snapshots, service latency, quota, price, cost, token accounting, or authenticated telemetry.
+- Active-plugin installation, marketplace update, host configuration, hooks, MCP, daemon, queue, scheduler, or production dispatch integration.
 - Cryptographic signing, trusted build identity, SBOM generation, dependency vulnerability scanning, fuzzing, load testing, or third-party archive extraction behavior.
 
 ## Evidence limitations

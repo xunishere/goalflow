@@ -39,6 +39,14 @@ Each task directory and every state/lock/artifact path component must be a norma
 
 Read [contract.md](references/contract.md), [runtime-layout.md](references/runtime-layout.md), [roles.md](references/roles.md), and [assurance.md](references/assurance.md). Prepare one Run with one observable objective, a bounded manifest, exact inputs and outputs, authority, constraints, checks, a leaf role, and `--result-profile control|decision|evidence`. Omission safely selects `control`; `evidence` is never implicit. Consolidate homogeneous micro-fixes that share that objective, writer, target set, and checks into the same Executor Run before validation. Use an available host-native agent whose capability matches the profile and create it from the bounded Run packet; GoalFlow does not auto-install or dispatch custom agents.
 
+### Select a host-native candidate
+
+When there are two or more compatible candidates, the parent must build a bounded route request from a fresh host-observed snapshot and invoke exactly `goalflow route --request <file>` before creating the host-native leaf agent. Launch only the returned `selected_candidate_id`. Treat `NO_ELIGIBLE_CAPACITY` as a blocker; do not guess a candidate or claim that work is queued. Because the proposal does not reserve capacity, refresh the snapshot and re-route if capacity changes before host admission or launch.
+
+The parent must obtain and understand each candidate's `active` and `pending` work, optional `max_concurrency`, positive routing `weight`, and `enabled`, `healthy`, `circuit_open`, and optional `cooldown_until` state. `active + pending` is the admitted load, `max_concurrency` is the optional admission ceiling, `weight` scales capacity, `enabled` and `healthy` must both be true, `circuit_open` must be false, and `cooldown_until` must be absent or reached at the decision time. The parent must also verify required agent and Result-profile compatibility. A single compatible candidate may be used directly only after these same eligibility and immediate host-admission checks.
+
+Routing is a pure deterministic proposal over caller-supplied data. It does not reserve capacity, discover telemetry, mutate health, queue, schedule, or dispatch. See [capacity-aware load routing](../../docs/load-routing.md) for the strict request and decision contract, selection rules, and admission-race limits.
+
 For every direct document or image content operation, including one small read or edit, also read [artifact-context.md](references/artifact-context.md). The parent routes by locator and identity; the bounded leaf performs the content operation and returns references.
 
 For a writer, acquire the repository writer slot with the same Goal/Stage/Run identity and exact sorted targets before starting. New Goals are always assurance format 2. Legacy Goals exist only through explicit compatibility/migration and retain the distinct Validator Run and `accept record` path.

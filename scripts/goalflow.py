@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime as datetime_module
 import errno
 import hashlib
 import json
@@ -29,6 +30,11 @@ SCHEMA_VERSION = 1
 ASSURANCE_GOAL_FORMAT_VERSION = 2
 COMPATIBILITY_FORMAT_LABEL = "legacy-v1"
 MAX_JSON_BYTES = 262_144
+MAX_ROUTE_RESULT_BYTES = 4_096
+MAX_ROUTE_CANDIDATES = 24
+# Routing accepts exact integer arithmetic, but must not permit hostile direct-API
+# bignums to make comparison and multiplication resource-unbounded.
+MAX_ROUTE_INTEGER_BITS = 4_096
 MAX_RESULT_BYTES = 16_384
 MAX_RECOVERY_BYTES = 8_192
 MAX_OUTPUT_PAGE_BYTES = 32_768
@@ -85,6 +91,9 @@ SAFE_PATH_PATTERN = (
     rf"(?!.*(?:^|/){WINDOWS_DEVICE_BASENAME_PATTERN}(?:\.[^/]*)?(?:/|$))(?!.*\/$).+$"
 )
 ID_RE = re.compile(ID_PATTERN)
+ROUTE_TIMESTAMP_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
 SAFE_PATH_RE = re.compile(SAFE_PATH_PATTERN)
 SECRET_PATH_PARTS = frozenset({".env", ".apikey", "credential", "credentials", "secret", "secrets", "token", "tokens"})
 PRIVATE_KEY_BASENAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "privatekey", "private-key", "private_key"})
@@ -154,6 +163,14 @@ def bounded_text(value: Any, maximum_bytes: int) -> str:
     if len(data) <= maximum_bytes:
         return text
     return data[: maximum_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+def _route_diagnostic_fragment(value: Any, maximum_bytes: int) -> str:
+    """Return bounded printable ASCII for one untrusted route diagnostic fragment."""
+    escaped = json.dumps(str(value), ensure_ascii=True)[1:-1]
+    if len(escaped) <= maximum_bytes:
+        return escaped
+    return escaped[: maximum_bytes - 3] + "..."
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -510,6 +527,240 @@ def read_json(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise GoalFlowError(f"JSON record must be an object: {path}")
     return value
+
+
+def _route_strict_json_object(data: bytes, *, label: str) -> dict[str, Any]:
+    """Decode one untrusted route request without JSON extension values or duplicate keys."""
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"non-finite JSON value is forbidden: {value}")
+
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(data.decode("utf-8"), parse_constant=reject_constant,
+                           object_pairs_hook=reject_duplicates)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise GoalFlowError(
+            f"invalid route request {label}: {_route_diagnostic_fragment(exc, 512)}"
+        ) from exc
+    if not isinstance(value, dict):
+        raise GoalFlowError(f"route request must be an object: {label}")
+    return value
+
+
+def _route_request_components(path: Path) -> tuple[list[str], str]:
+    """Return a lexical, no-dot path rooted at / without resolving caller input."""
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise GoalFlowError("route request path is invalid") from exc
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise GoalFlowError("route request path is invalid")
+    label = _route_diagnostic_fragment(raw, 256)
+    if raw.startswith("/"):
+        parts = raw.split("/")[1:]
+    else:
+        # Anchor relative input to cwd lexically; do not silently collapse . or ...
+        cwd = os.getcwd()
+        if not cwd.startswith("/") or "\x00" in cwd:
+            raise GoalFlowError("route request path is invalid")
+        parts = cwd.split("/")[1:] + raw.split("/")
+    if not parts or any(not part or part in {".", ".."} for part in parts):
+        raise GoalFlowError("route request path is invalid")
+
+    # Darwin exposes these first-level system aliases as root-owned symlinks.  Permit
+    # only their exact OS-owned form, then traverse the physical target no-follow.
+    if sys.platform == "darwin" and parts[0] in {"var", "tmp", "etc"}:
+        alias = "/" + parts[0]
+        target = {"var": "private/var", "tmp": "private/tmp", "etc": "private/etc"}[parts[0]]
+        try:
+            alias_stat = os.lstat(alias)
+            target_stat = os.lstat("/" + target)
+            if (not stat.S_ISLNK(alias_stat.st_mode) or is_reparse_stat(alias_stat)
+                    or alias_stat.st_uid != 0 or os.readlink(alias) != target
+                    or not stat.S_ISDIR(target_stat.st_mode) or is_reparse_stat(target_stat)
+                    or target_stat.st_uid != alias_stat.st_uid):
+                raise GoalFlowError("route request path uses an unsafe system alias")
+        except GoalFlowError:
+            raise
+        except OSError as exc:
+            raise GoalFlowError("route request path uses an unsafe system alias") from exc
+        parts = target.split("/") + parts[1:]
+    return parts, label
+
+
+def read_route_request(path: Path) -> dict[str, Any]:
+    """Read one bounded regular request via no-follow descriptors from root."""
+    parts, label = _route_request_components(path)
+    required_flags = ("O_DIRECTORY", "O_NOFOLLOW")
+    if (os.open not in getattr(os, "supports_dir_fd", set())
+            or any(not getattr(os, name, 0) for name in required_flags)):
+        raise GoalFlowError("platform lacks secure route-request path traversal")
+    directory_descriptors: list[int] = []
+    descriptor: int | None = None
+    directory_flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                       | os.O_DIRECTORY | os.O_NOFOLLOW)
+    leaf_flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW
+                  | getattr(os, "O_NONBLOCK", 0))
+    try:
+        current = os.open("/", directory_flags)
+        directory_descriptors.append(current)
+        for part in parts[:-1]:
+            current = os.open(part, directory_flags, dir_fd=current)
+            observed = os.fstat(current)
+            if not stat.S_ISDIR(observed.st_mode) or is_reparse_stat(observed):
+                raise GoalFlowError("route request ancestor is not a regular directory")
+            directory_descriptors.append(current)
+        descriptor = os.open(parts[-1], leaf_flags, dir_fd=current)
+    except GoalFlowError:
+        for directory_descriptor in reversed(directory_descriptors):
+            os.close(directory_descriptor)
+        raise
+    except OSError as exc:
+        for directory_descriptor in reversed(directory_descriptors):
+            os.close(directory_descriptor)
+        raise GoalFlowError(f"unable to securely open route request {label}") from exc
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or is_reparse_stat(before) or before.st_size > MAX_JSON_BYTES:
+            raise GoalFlowError(f"route request is not regular or exceeds {MAX_JSON_BYTES} bytes: {label}")
+        data = bytearray()
+        while True:
+            chunk = os.read(descriptor, min(1024 * 1024, MAX_JSON_BYTES + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > MAX_JSON_BYTES:
+                raise GoalFlowError(f"route request exceeds {MAX_JSON_BYTES} bytes: {label}")
+        after = os.fstat(descriptor)
+        if len(data) != before.st_size or not same_file_observation(before, after):
+            raise GoalFlowError("route request changed while being read")
+    except OSError as exc:
+        raise GoalFlowError(f"unable to read route request {label}") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        for directory_descriptor in reversed(directory_descriptors):
+            os.close(directory_descriptor)
+    return _route_strict_json_object(bytes(data), label=label)
+
+
+def _route_integer(value: Any, label: str, *, minimum: int = 0, maximum: int | None = None) -> int:
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or value.bit_length() > MAX_ROUTE_INTEGER_BITS
+            or value < minimum or (maximum is not None and value > maximum)):
+        raise GoalFlowError(f"route {label} is invalid")
+    return value
+
+
+def _route_timestamp(value: Any, label: str) -> datetime_module.datetime:
+    if not isinstance(value, str) or not value or len(value) > 64 or not ROUTE_TIMESTAMP_RE.fullmatch(value):
+        raise GoalFlowError(f"route {label} is invalid")
+    try:
+        parsed = datetime_module.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError as exc:
+        raise GoalFlowError(f"route {label} is invalid") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise GoalFlowError(f"route {label} must include a timezone")
+    return parsed.astimezone(datetime_module.timezone.utc)
+
+
+def _route_id(value: Any, label: str) -> str:
+    """Validate route-only identifiers without reflecting untrusted input in errors."""
+    if not isinstance(value, str) or len(value) > 128 or not ID_RE.fullmatch(value):
+        raise GoalFlowError(f"route {label} is invalid")
+    return value
+
+
+def _route_member_list(value: Any, label: str, permitted: set[str]) -> list[str]:
+    if not isinstance(value, list) or not value or len(value) > len(permitted):
+        raise GoalFlowError(f"route {label} is invalid")
+    if any(not isinstance(item, str) or item not in permitted for item in value) or len(set(value)) != len(value):
+        raise GoalFlowError(f"route {label} is invalid")
+    return value
+
+
+def route_capacity_aware(request: Any) -> dict[str, Any]:
+    """Pure, deterministic capacity-aware routing proposal; never dispatches work."""
+    top_keys = {"schema_version", "record_type", "request_id", "decision_time", "algorithm", "required", "candidates"}
+    candidate_keys = {"id", "profiles", "result_profiles", "weight", "active", "pending", "max_concurrency", "enabled", "healthy", "circuit_open", "cooldown_until"}
+    if not isinstance(request, dict) or set(request) != top_keys:
+        raise GoalFlowError("route request schema is invalid")
+    if _route_integer(request.get("schema_version"), "schema_version", minimum=1, maximum=1) != 1 or request.get("record_type") != "goalflow_route_request":
+        raise GoalFlowError("route request schema is unsupported")
+    request_id = _route_id(request.get("request_id"), "request_id")
+    decision_time = _route_timestamp(request.get("decision_time"), "decision_time")
+    algorithm = request.get("algorithm")
+    if not isinstance(algorithm, dict) or set(algorithm) != {"name", "choice_count"} or algorithm.get("name") not in {"least_loaded", "power_of_two"}:
+        raise GoalFlowError("route algorithm is invalid")
+    choice_count = _route_integer(algorithm.get("choice_count"), "choice_count", minimum=1, maximum=MAX_ROUTE_CANDIDATES)
+    required = request.get("required")
+    if not isinstance(required, dict) or set(required) != {"profile", "result_profile"}:
+        raise GoalFlowError("route required profile is invalid")
+    profile, result_profile = required.get("profile"), required.get("result_profile")
+    if not isinstance(profile, str) or profile not in AGENT_PROFILES or not isinstance(result_profile, str) or result_profile not in RESULT_PROJECTION_LIMITS:
+        raise GoalFlowError("route required profile is invalid")
+    candidates = request.get("candidates")
+    if not isinstance(candidates, list) or not candidates or len(candidates) > MAX_ROUTE_CANDIDATES:
+        raise GoalFlowError("route candidates are invalid")
+    parsed: list[dict[str, Any]] = []
+    identifiers: set[str] = set()
+    for raw in candidates:
+        if not isinstance(raw, dict) or set(raw) != candidate_keys:
+            raise GoalFlowError("route candidate schema is invalid")
+        candidate_id = _route_id(raw.get("id"), "candidate id")
+        if candidate_id in identifiers:
+            raise GoalFlowError("route candidate IDs must be unique")
+        identifiers.add(candidate_id)
+        profiles = _route_member_list(raw.get("profiles"), "candidate profiles", AGENT_PROFILES)
+        result_profiles = _route_member_list(raw.get("result_profiles"), "candidate result_profiles", set(RESULT_PROJECTION_LIMITS))
+        weight = _route_integer(raw.get("weight"), "candidate weight", minimum=1)
+        active = _route_integer(raw.get("active"), "candidate active")
+        pending = _route_integer(raw.get("pending"), "candidate pending")
+        maximum = raw.get("max_concurrency")
+        if maximum is not None:
+            maximum = _route_integer(maximum, "candidate max_concurrency", minimum=1)
+        for name in ("enabled", "healthy", "circuit_open"):
+            if not isinstance(raw.get(name), bool):
+                raise GoalFlowError(f"route candidate {name} is invalid")
+        cooldown = raw.get("cooldown_until")
+        cooldown_time = None if cooldown is None else _route_timestamp(cooldown, "candidate cooldown_until")
+        parsed.append({"id": candidate_id, "profiles": profiles, "result_profiles": result_profiles,
+                       "weight": weight, "active": active, "pending": pending, "max_concurrency": maximum,
+                       "enabled": raw["enabled"], "healthy": raw["healthy"], "circuit_open": raw["circuit_open"],
+                       "cooldown": cooldown_time})
+    def tie(item: dict[str, Any]) -> tuple[str, str]:
+        identity = item["id"]
+        return hashlib.sha256(f"{request_id}:{identity}".encode("utf-8")).hexdigest(), identity
+    eligible = [item for item in parsed if item["enabled"] and item["healthy"] and not item["circuit_open"]
+                and profile in item["profiles"] and result_profile in item["result_profiles"]
+                and (item["max_concurrency"] is None or item["active"] + item["pending"] < item["max_concurrency"])
+                and (item["cooldown"] is None or item["cooldown"] <= decision_time)]
+    eligible.sort(key=tie)
+    considered = eligible if algorithm["name"] == "least_loaded" else eligible[:min(choice_count, len(eligible))]
+    selected = None
+    if considered:
+        # Compare (active + pending + 1) / weight exactly, then the frozen tie key.
+        selected = considered[0]
+        for item in considered[1:]:
+            left = (item["active"] + item["pending"] + 1) * selected["weight"]
+            right = (selected["active"] + selected["pending"] + 1) * item["weight"]
+            if left < right or (left == right and tie(item) < tie(selected)):
+                selected = item
+    result = {"schema_version": 1, "record_type": "goalflow_route_decision", "request_id": request_id,
+              "decision_time": request["decision_time"], "algorithm": {"name": algorithm["name"], "choice_count": choice_count},
+              "status": "proposed" if selected else "blocked", "reason": None if selected else "NO_ELIGIBLE_CAPACITY",
+              "eligible_candidate_count": len(eligible), "considered_candidate_ids": [item["id"] for item in considered],
+              "selected_candidate_id": selected["id"] if selected else None}
+    if len(canonical_bytes(result)) > MAX_ROUTE_RESULT_BYTES:
+        raise GoalFlowError(f"route result exceeds {MAX_ROUTE_RESULT_BYTES} bytes")
+    return result
 
 
 def require_id(value: str, label: str) -> str:
@@ -3367,6 +3618,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compatibility-mode", choices=["legacy-v1"], help="explicitly permit legacy-v1 Goal reads/mutations for compatibility")
     parser.add_argument("--version", action="version", version=f"GoalFlow {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
+    route = sub.add_parser("route", help="produce a pure capacity-aware routing proposal")
+    route.add_argument("--request", required=True, help="bounded JSON route request file")
     for name in ("inspect", "validate", "list-goals"):
         sub.add_parser(name)
     recover = sub.add_parser("recover")
@@ -3436,6 +3689,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command == "route":
+        return route_capacity_aware(read_route_request(Path(args.request)))
     if args.command == "init": return command_init(args)
     if args.command in {"inspect", "validate", "list-goals", "recover", "outputs"}: return command_read(args)
     if args.command == "goal": return command_goal(args)

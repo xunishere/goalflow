@@ -1,5 +1,12 @@
 # GoalFlow remediation changelog
 
+## Unreleased — capacity-aware route proposal (2026-08-13)
+
+- Integrated the strict `goalflow route --request <file>` proposal into the host-facing skill workflow for multi-candidate leaf selection.
+- Documented the request/decision schemas, eligibility and exact weighted-load rules, deterministic request-scoped ordering, blocked result, and admission-race boundary.
+- Failed closed on route timestamps beyond six fractional digits and escaped route path/parser diagnostics as bounded single-line text.
+- Kept routing pure: GoalFlow does not discover telemetry, reserve capacity, mutate health, queue, schedule, create agents, or dispatch work.
+
 ## Unreleased — bounded parent-context projections (2026-08-11)
 
 - Added pre-dispatch `control` (2 KiB default), `decision` (8 KiB), and explicit `evidence` (16 KiB) Run Result profiles.

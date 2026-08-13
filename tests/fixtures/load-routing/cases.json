@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "record_type": "goalflow_load_routing_cases",
+  "sources": ["SOURCES.md"],
+  "cases": {
+    "weighted": {
+      "request_id": "weighted-case",
+      "decision_time": "2026-08-12T00:00:00+00:00",
+      "algorithm": {"name": "least_loaded", "choice_count": 2},
+      "candidates": [
+        {"id": "light-weight-1", "weight": 1, "active": 1, "pending": 0},
+        {"id": "heavy-weight-4", "weight": 4, "active": 3, "pending": 0}
+      ],
+      "selected_candidate_id": "heavy-weight-4"
+    },
+    "pending": {
+      "request_id": "pending-case",
+      "decision_time": "2026-08-12T00:00:00+00:00",
+      "algorithm": {"name": "least_loaded", "choice_count": 2},
+      "candidates": [
+        {"id": "busy-pending", "weight": 1, "active": 0, "pending": 3},
+        {"id": "available", "weight": 1, "active": 1, "pending": 0}
+      ],
+      "selected_candidate_id": "available"
+    },
+    "rejoin": {
+      "request_id": "rejoin-case",
+      "decision_time": "2026-08-12T00:00:00+00:00",
+      "algorithm": {"name": "least_loaded", "choice_count": 2},
+      "candidates": [
+        {"id": "recovered", "weight": 1, "active": 0, "pending": 0},
+        {"id": "loaded", "weight": 1, "active": 4, "pending": 0}
+      ],
+      "selected_candidate_id": "recovered"
+    }
+  }
+}

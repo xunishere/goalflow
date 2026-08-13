@@ -4,7 +4,7 @@ GoalFlow has one product surface and one core CLI: `scripts/goalflow.py`.
 
 ## Core layers
 
-- `scripts/goalflow.py`: public `goalflow` command, Goal/Stage/Run runtime, acceptance/assurance authority, and host-neutral dispatch.
+- `scripts/goalflow.py`: public `goalflow` command, Goal/Stage/Run runtime, acceptance/assurance authority, and a pure proposal layer for capacity-aware routing.
 - `scripts/goalflow_tasks.py`: internal task-record module used only through `goalflow task ...` and the Pi extension. It is not a separately published CLI or plugin.
 - `.codex-runtime`: existing project-local Goal/Stage/Run checkpoint and immutable objects. Its format is not moved for Pi.
 - task store: one directory per delegated task, each with its own `state.json`, `artifacts/`, and mutation lock.
@@ -23,6 +23,10 @@ Only the existing runtime commands can publish a Run Result, validation record, 
 Pi convention is `.pi-tasks`; initialized Codex GoalFlow convention is `.codex-runtime/tasks`. The Codex root is eligible only after bounded runtime-index and canonical project-identity verification. Explicit Codex host selection safely falls back to project `.pi-tasks` before initialization, so task-first execution cannot create `.codex-runtime` or block two-phase runtime initialization. `--task-root` makes the same store usable from either host, and `--host pi|codex|auto` controls default discovery. `GOALFLOW_TASK_ROOT` and `GOALFLOW_HOME/tasks` are host-neutral overrides.
 
 Task roots are independent of `.codex-runtime/state.json`; old GoalFlow projects continue unchanged. A verified Codex project gains a `tasks/` child only when task commands select that root. Pi does not require moving the Goal/Stage/Run runtime. Runtime authority files remain byte-identical across task lifecycle mutations.
+
+## Routing boundary
+
+The `route` command is a pure proposal layer between a host-observed capacity snapshot and a deterministic candidate decision. It does not discover telemetry, reserve capacity, mutate candidate health, queue work, schedule execution, create an agent, or dispatch a Run. The host supplies trusted state, performs a fresh admission check, and launches only the selected host-native candidate. See [capacity-aware load routing](load-routing.md).
 
 ## Safety model
 

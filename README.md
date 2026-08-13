@@ -103,6 +103,16 @@ Keep homogeneous micro-fixes with one observable objective, one exact target set
 
 See `skills/goalflow/references/` for the runtime contract, roles, assurance, layout, and legacy control-plane migration boundary.
 
+## Capacity-aware routing
+
+When a host has multiple compatible leaf-agent candidates, it can submit one fresh, bounded capacity snapshot and receive a deterministic proposal:
+
+```bash
+python3 scripts/goalflow.py route --request /safe/route-request.json
+```
+
+The host remains responsible for trusted telemetry, admission, and launching only the proposed candidate. GoalFlow neither reserves capacity nor queues, schedules, or dispatches work. See [capacity-aware load routing](docs/load-routing.md) for the strict JSON contract and selection rules.
+
 ## Verification
 
 ```bash
