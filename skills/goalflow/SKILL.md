@@ -41,6 +41,14 @@ Read [contract.md](references/contract.md), [runtime-layout.md](references/runti
 
 ### Select a host-native candidate
 
+If another deterministic router selects a model, reasoning effort, role, or agent identity, its request and RoutePlan are not a GoalFlow capacity request. Never pass that router's request or RoutePlan to `goalflow route`. Keep the protocols and their immutable outputs distinct, then use this order at the parent's final pre-spawn branch:
+
+1. Obtain any separate model/role proposal without creating an agent.
+2. From fresh host-observed state, build a separate `goalflow_route_request` whose candidate IDs map one-to-one to identities the native creation tool can address.
+3. Invoke exactly `goalflow route --request <file>` and validate the returned decision identity, exact schema, status/reason pair, and selected-candidate membership.
+4. For a proposed decision, immediately re-observe host admission state. If compatibility, capacity, health, circuit, or cooldown changed, discard that proposal and route a fresh snapshot.
+5. Only after the recheck may the parent create the host-native leaf agent using exactly `selected_candidate_id`, together with any independently selected model/effort/role settings. If the native tool cannot address that candidate ID, fail closed and keep the work with the parent; never substitute another candidate or claim GoalFlow controlled the launch.
+
 When there are two or more compatible candidates, the parent must build a bounded route request from a fresh host-observed snapshot and invoke exactly `goalflow route --request <file>` before creating the host-native leaf agent. Launch only the returned `selected_candidate_id`. Treat `NO_ELIGIBLE_CAPACITY` as a blocker; do not guess a candidate or claim that work is queued. Because the proposal does not reserve capacity, refresh the snapshot and re-route if capacity changes before host admission or launch.
 
 The parent must obtain and understand each candidate's `active` and `pending` work, optional `max_concurrency`, positive routing `weight`, and `enabled`, `healthy`, `circuit_open`, and optional `cooldown_until` state. `active + pending` is the admitted load, `max_concurrency` is the optional admission ceiling, `weight` scales capacity, `enabled` and `healthy` must both be true, `circuit_open` must be false, and `cooldown_until` must be absent or reached at the decision time. The parent must also verify required agent and Result-profile compatibility. A single compatible candidate may be used directly only after these same eligibility and immediate host-admission checks.

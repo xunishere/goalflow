@@ -6,7 +6,7 @@
 - Windows reparse-point and Linux filesystem execution; the final suite ran on the local macOS host only.
 - Malicious administrator, compromised kernel, network filesystem, storage-controller, power-loss, and filesystem-corruption threat models.
 - Live model calls, empirical Terra/Sol quality comparison, live host-capacity snapshots, service latency, quota, price, cost, token accounting, or authenticated telemetry.
-- Active-plugin installation, marketplace update, host configuration, hooks, MCP, daemon, queue, scheduler, or production dispatch integration.
+- Native spawn interception, authoritative host telemetry, atomic capacity reservation, host hooks, MCP, daemon, queue, scheduler, and unattended production dispatch integration.
 - Cryptographic signing, trusted build identity, SBOM generation, dependency vulnerability scanning, fuzzing, load testing, or third-party archive extraction behavior.
 
 ## Evidence limitations
@@ -19,3 +19,5 @@
 ## Covered structural behaviors
 
 The 11-case corpus covers simple=4, complex=4, deep=3 and the required behavior union: compact terminal handoff, dual-control fail-closed, homogeneous batch, immutable input reuse, Markdown checksum, read-only review, retry lock coordination, low/medium/high route calibration, and VCS-safe packaging. This is structural coverage, not live model or production-migration evidence.
+
+The host-routing integration suite executes the real GoalFlow CLI behind a deterministic simulated host. It covers strict capacity-request adaptation, independent full-decision verification before simulated spawn, load-driven target changes, mandatory admission-state re-observation, exact cross-protocol diagnosis, and no-spawn failure behavior. It does not prove that Pi, Codex, or Claude native creation APIs are intercepted, nor that a live capacity snapshot is authoritative or reserved.

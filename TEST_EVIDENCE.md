@@ -2,6 +2,32 @@
 
 Environment: local macOS host. The Python test suite ran offline. Skill/plugin validation used an isolated temporary PyYAML dependency, and the validated plugin was reinstalled from the existing local `personal` marketplace; no migration, model call, credential access, or external-service mutation was performed.
 
+## 2026-08-23 pre-spawn routing integration repair
+
+| Check | Exit | Result |
+|---|---:|---|
+| Red-first host integration suite | 1 | Before implementation: 7 ordered-contract failures and 2 missing-adapter errors. |
+| First focused host integration suite | 0 | 9/9 passed, including real-CLI load flips, blocked/no-spawn, malformed decisions, admission re-observation, protocol mismatch, and impossible-count rejection. |
+| Independent review | 1 | Verdict `revise`: re-observation was optional, semantic decision forgery remained possible, and the cross-protocol fingerprint was too broad. |
+| Review red tests | 1 | 13 deterministic failures reproduced the missing re-observer, nine impossible proposal variants, and three over-broad protocol classifications. |
+| Real packet-shape red test | 1 | A final fixture audit caught the actual object-shaped `required_capabilities` and array-shaped `cooldowns`; the exact fingerprint was corrected before review. |
+| Second independent review | 1 | Verdict `revise`: actual failure RoutePlan statuses were not recognized and nested subject values were not fully type-checked. |
+| RoutePlan status/type red tests | 1 | Eight failures reproduced five missing authoritative failure statuses and three incorrectly accepted nested types. |
+| Adjacent convergence red tests | 1 | Three additional failures caught wrong subject types in the route-codex request itself; neighboring capability, cooldown, role-map, cross-map, digest, and boolean-score cases already failed closed. |
+| Third focused host integration suite | 0 | 11/11 passed after complete authoritative status coverage and typed request/RoutePlan nested fingerprints. |
+| All load-routing tests | 0 | 116 tests passed in 13.468 s. |
+| Full discovery | 0 | 232 tests passed in 52.871 s. |
+| Actual foreign-packet replay | 2 | A frozen real request and real `READY` RoutePlan both exited 2 with the constant non-reflecting protocol-mismatch diagnostic. |
+| Third independent review | 0 | Verdict `ACCEPT`; no blocker, major, or minor findings, all five immutable inputs matched, and 11/11 focused tests passed. |
+| Post-cachebuster full discovery | 0 | 232 tests passed in 53.484 s after the Codex plugin version was refreshed. |
+| Plugin reinstall | 0 | Installed and enabled `goalflow@personal` version `0.4.0+codex.20260823074107`; installed routing, skill, and documentation hashes match the source tree. |
+| Compile and CLI smoke | 0 | `compileall`, main CLI help, task CLI help, and `git diff --check` passed. |
+| Skill validator | 0 | `Skill is valid!` under local Python 3.12 with PyYAML. |
+| Plugin validator | 0 | Plugin validation passed under local Python 3.12 with PyYAML. |
+| Package dry-run | 0 | `npm pack --dry-run --json` produced a 44-entry package manifest. |
+
+The simulated-host suite proves that a strict GoalFlow capacity request is built, the real CLI decision is independently matched against the complete deterministic eligibility/consideration/winner oracle, every executable proposal is followed by a mandatory admission re-observation, changing load changes the spawned logical target, and any mismatch prevents that simulated spawn. It does not prove native Pi/Codex/Claude spawn interception, authoritative live telemetry, or atomic capacity reservation.
+
 ## Final release checks
 
 | Check | Command | Exit | Result |

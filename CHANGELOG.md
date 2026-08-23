@@ -1,5 +1,14 @@
 # GoalFlow remediation changelog
 
+## Unreleased — pre-spawn routing integration repair (2026-08-23)
+
+- Made the shared host workflow distinguish model/role RoutePlans from GoalFlow capacity requests and require a separate fresh capacity snapshot before native creation.
+- Required a mandatory immediate host-admission re-observation for every executable proposal and selected-candidate-only native creation; an omitted re-observer, changed snapshot, or unaddressable candidate now fails closed by contract.
+- Independently verify the complete deterministic eligibility, considered-set, and winner decision before simulated native creation, rejecting forged disabled, unhealthy, saturated, incompatible, cooling, or non-winning candidates.
+- Added a targeted, non-reflecting protocol-mismatch diagnostic gated by exact, typed `route-codex-subagents` request and RoutePlan fingerprints, including all authoritative success/failure statuses and nested subject/role consistency.
+- Replaced phrase-only confidence with real-CLI simulated-host tests covering load-driven target flips, route-before-spawn ordering, malformed or impossible decisions, blocked capacity, admission races, and no-spawn failure behavior.
+- Kept the boundary honest: GoalFlow still does not intercept native spawn, discover telemetry, reserve capacity, or claim production dispatch integration.
+
 ## Unreleased — capacity-aware route proposal (2026-08-13)
 
 - Integrated the strict `goalflow route --request <file>` proposal into the host-facing skill workflow for multi-candidate leaf selection.

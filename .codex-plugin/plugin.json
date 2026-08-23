@@ -1,6 +1,6 @@
 {
   "name": "goalflow",
-  "version": "0.4.0+codex.20260812164656",
+  "version": "0.4.0+codex.20260823074107",
   "description": "Deterministic Goal/Stage/Run orchestration with recoverable task records, bounded parent-context handoffs, and immutable snapshot assurance.",
   "author": {
     "name": "Local developer"

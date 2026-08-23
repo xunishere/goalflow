@@ -10,6 +10,20 @@ python3 scripts/goalflow.py route --request /safe/route-request.json
 
 The request file must be a regular file reached through no-follow path traversal, must not change while read, and is bounded by the CLI's JSON input limit. JSON must be UTF-8 with no duplicate keys or non-finite extension values.
 
+## Compose with a model or role router
+
+Capacity routing and model/role routing are separate protocols. A `route-codex-subagents` request or RoutePlan may select a model, reasoning effort, role, or proposed agent identity, but it is not a GoalFlow capacity request and must never be passed to `goalflow route`. GoalFlow deliberately reports that recognizable mismatch before generic schema validation.
+
+At the host's final pre-spawn branch, keep the two outputs distinct and use this order:
+
+1. Obtain any separate model/role proposal without creating an agent.
+2. Observe fresh per-candidate host capacity and build a separate `goalflow_route_request`. Every candidate ID must map one-to-one to an identity the native creation tool can address.
+3. Invoke `goalflow route`, then validate the exact decision schema, repeated request identity, status/reason pair, and selected-candidate membership.
+4. Immediately re-observe host admission state. Discard the proposal and route a new snapshot if compatibility, capacity, health, circuit, or cooldown changed.
+5. Only then create the native child addressed by `selected_candidate_id`, while applying any independently selected model/effort/role settings.
+
+If the native creation tool cannot address `selected_candidate_id`, the host must fail closed or keep the work with the parent. Substituting another target, launching first and routing later, or treating a model-router plan as a GoalFlow request means GoalFlow did not control that launch.
+
 ## Strict request shape
 
 The top-level object and every nested object have exact key sets; unknown or missing keys fail closed. The request is:

@@ -690,6 +690,126 @@ def route_capacity_aware(request: Any) -> dict[str, Any]:
     """Pure, deterministic capacity-aware routing proposal; never dispatches work."""
     top_keys = {"schema_version", "record_type", "request_id", "decision_time", "algorithm", "required", "candidates"}
     candidate_keys = {"id", "profiles", "result_profiles", "weight", "active", "pending", "max_concurrency", "enabled", "healthy", "circuit_open", "cooldown_until"}
+    route_codex_request_keys = {
+        "policy_version", "request_id", "decision_time", "current_task_id", "stage_id", "run_id",
+        "active_agent_ids", "mode", "objective", "task_class", "features", "feature_evidence",
+        "source_conflict", "authority", "source_precedence", "acceptance_checks", "context_manifest",
+        "dependencies", "writer_lock", "fork", "required_capabilities", "host", "cooldowns",
+    }
+    route_codex_subject_keys = {
+        "subject_run_id", "subject_executor_agent_id", "subject_execution_stopped",
+        "subject_result_ref", "subject_result_sha256", "subject_writer_lock_reconciled",
+    }
+    route_codex_plan_keys = {
+        "current_task_id", "policy_version", "reason", "risk_band", "route_plan",
+        "run_id", "score", "stage_id", "status",
+    }
+    route_codex_nested_plan_keys = {
+        "roles", "models", "efforts", "agent_ids", "subject_run_id",
+        "subject_executor_agent_id", "subject_execution_stopped", "subject_result_ref",
+        "subject_result_sha256", "subject_writer_lock_reconciled",
+    }
+
+    def is_route_codex_request(value: Any) -> bool:
+        if not isinstance(value, dict) or frozenset(value) not in {
+                frozenset(route_codex_request_keys),
+                frozenset(route_codex_request_keys | route_codex_subject_keys)}:
+            return False
+        task_class = value.get("task_class")
+        has_subject = set(value) == route_codex_request_keys | route_codex_subject_keys
+        if (value.get("policy_version") != "1.3-design-terra-sol"
+                or task_class not in {
+                    "SCOUT", "RESEARCH", "PLAN", "IMPLEMENT", "REVIEW", "VERIFY",
+                    "UI_OPERATE", "INCIDENT_TRIAGE",
+                }
+                or has_subject != (task_class in {"REVIEW", "VERIFY"})):
+            return False
+        if any(not isinstance(value.get(key), str) or not value[key]
+               for key in ("request_id", "decision_time", "current_task_id", "stage_id", "run_id", "mode", "objective")):
+            return False
+        mapping_keys = {
+            "features", "feature_evidence", "authority", "fork", "required_capabilities", "host",
+        }
+        list_keys = {
+            "active_agent_ids", "source_precedence", "acceptance_checks", "context_manifest",
+            "dependencies", "cooldowns",
+        }
+        if (not all(isinstance(value.get(key), dict) for key in mapping_keys)
+                or not all(isinstance(value.get(key), list) for key in list_keys)
+                or not isinstance(value.get("source_conflict"), bool)
+                or (value.get("writer_lock") is not None
+                    and not isinstance(value.get("writer_lock"), dict))):
+            return False
+        if not has_subject:
+            return True
+        subject_strings = (
+            value.get("subject_run_id"), value.get("subject_executor_agent_id"),
+            value.get("subject_result_ref"), value.get("subject_result_sha256"),
+        )
+        digest = value.get("subject_result_sha256")
+        return (all(isinstance(item, str) and item for item in subject_strings)
+                and isinstance(value.get("subject_execution_stopped"), bool)
+                and isinstance(value.get("subject_writer_lock_reconciled"), bool)
+                and len(digest) == 64
+                and all(character in "0123456789abcdef" for character in digest))
+
+    def is_route_codex_plan(value: Any) -> bool:
+        if not isinstance(value, dict) or set(value) != route_codex_plan_keys:
+            return False
+        nested = value.get("route_plan")
+        if (value.get("policy_version") != "1.3-design-terra-sol"
+                or value.get("status") not in {
+                    "READY", "BLOCK", "WAIT_OR_BLOCK", "UNAVAILABLE",
+                    "BLOCK_AND_REPACKET", "ABSTAIN_TO_PARENT",
+                }
+                or not isinstance(value.get("reason"), str)
+                or value.get("risk_band") not in {None, "LOW", "MODERATE", "HIGH"}
+                or (value.get("score") is not None
+                    and (isinstance(value.get("score"), bool) or not isinstance(value.get("score"), int)))
+                or not isinstance(nested, dict) or set(nested) != route_codex_nested_plan_keys):
+            return False
+        if any(not isinstance(value.get(key), str) or not value[key]
+               for key in ("current_task_id", "stage_id", "run_id")):
+            return False
+        role_names = {"terminal", "planner", "executor", "verifier"}
+        role_maps = tuple(nested.get(key) for key in ("roles", "models", "efforts", "agent_ids"))
+        if any(not isinstance(mapping, dict) or set(mapping) != role_names for mapping in role_maps):
+            return False
+        roles, models, efforts, agent_ids = role_maps
+        for role in role_names:
+            role_plan = roles[role]
+            if role_plan is None:
+                if any(mapping[role] is not None for mapping in (models, efforts, agent_ids)):
+                    return False
+                continue
+            if (not isinstance(role_plan, dict) or set(role_plan) != {"profile_id", "capabilities"}
+                    or not isinstance(role_plan.get("profile_id"), str) or not role_plan["profile_id"]
+                    or not isinstance(role_plan.get("capabilities"), list)
+                    or any(not isinstance(capability, str) or not capability
+                           for capability in role_plan["capabilities"])
+                    or any(not isinstance(mapping[role], str) or not mapping[role]
+                           for mapping in (models, efforts, agent_ids))):
+                return False
+        subject_strings = (
+            nested.get("subject_run_id"), nested.get("subject_executor_agent_id"),
+            nested.get("subject_result_ref"), nested.get("subject_result_sha256"),
+        )
+        subject_bools = (
+            nested.get("subject_execution_stopped"), nested.get("subject_writer_lock_reconciled"),
+        )
+        if all(item is None for item in subject_strings + subject_bools):
+            return True
+        digest = nested.get("subject_result_sha256")
+        return (all(isinstance(item, str) and item for item in subject_strings)
+                and all(isinstance(item, bool) for item in subject_bools)
+                and len(digest) == 64
+                and all(character in "0123456789abcdef" for character in digest))
+
+    if is_route_codex_request(request) or is_route_codex_plan(request):
+        raise GoalFlowError(
+            "route request protocol mismatch: route-codex-subagents request/RoutePlan "
+            "is not goalflow_route_request"
+        )
     if not isinstance(request, dict) or set(request) != top_keys:
         raise GoalFlowError("route request schema is invalid")
     if _route_integer(request.get("schema_version"), "schema_version", minimum=1, maximum=1) != 1 or request.get("record_type") != "goalflow_route_request":
